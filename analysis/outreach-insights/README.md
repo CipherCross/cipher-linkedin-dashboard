@@ -45,6 +45,23 @@ from this directory.
   invites before and after 2026-07-01.
 - Acceptance timing is Kaplan–Meier.
 
+## Reply reasons
+
+A second study classifies what each replier said about the offer, into nine categories with a
+primary and an optional secondary reason (`labels/OBJECTIONS_CODEBOOK.md`), and compares the
+funnel across segments. Run steps 1–4 above with `SNAP=<today>` for `features.py`, then:
+
+1. `python objection_threads.py`: one thread per person and account with any inbound reply,
+   headed by its campaign, in batches in `data/objections/`.
+2. Claude labels each `batch_NN.jsonl` by hand against the codebook into `out_NN.jsonl`. As
+   above, this is analysis-only and never written back to the product.
+3. `SNAP=<today> python objection_report.py` writes `data/objections/reply_reasons.xlsx`. It
+   has a summary, every labelled reply, a QA sample for hand review, funnel rates per segment
+   on matured bases, and the accepted-but-silent pool by touches since the accept.
+
+An accepted lead with no synced chat shows 0 touches. That means LH2 never synced the chat,
+not that the lead got no follow-up, so the `has_synced_chat` column keeps those apart.
+
 ## When to re-run
 
 The September 2026 persona campaigns' replies mature in mid-November 2026.

@@ -1,10 +1,10 @@
 # Build one row per invited lead (person x campaign) with features and outcomes.
-import json, re
+import json, os, re
 import numpy as np, pandas as pd
 pd.set_option('future.infer_string', False)
 
-SNAP = pd.Timestamp('2026-10-13', tz='UTC')
-MATURE = pd.Timestamp('2026-09-08', tz='UTC')  # 35 days: >=90% of accepts and replies have landed
+SNAP = pd.Timestamp(os.environ.get('SNAP', '2026-10-13'), tz='UTC')
+MATURE = SNAP - pd.Timedelta(days=35)  # >=90% of accepts and replies have landed
 
 L = pd.read_pickle('data/leads_enriched.pkl')
 for c in ['added_at', 'invited_at', 'connected_at', 'first_message_at', 'replied_at', 'photo_synced_at']:
@@ -49,8 +49,8 @@ def offer_from_campaign(n):
     n = n or ''
     if 'UX/UI' in n: return 'UX/UI'
     if re.search(r'QA', n): return 'QA'
-    if re.search(r'Full.?Stack', n, re.I): return 'Full-stack'
-    if re.search(r'Mobile Dev', n): return 'Mobile dev'
+    if re.search(r'Full.?Stack|\bFS\b', n, re.I): return 'Full-stack'
+    if re.search(r'Mobile Dev|Mob Dev|→ Mob$', n): return 'Mobile dev'
     if re.search(r'Outstaff', n, re.I): return 'Outstaff'
     if re.search(r'Moderni', n, re.I): return 'App modernization'
     if re.search(r'Web ?2 ?Mob|Standart|Predictor|Detective', n, re.I): return 'Web2Mob'
