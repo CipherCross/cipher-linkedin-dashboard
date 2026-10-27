@@ -2,7 +2,8 @@
 
 A software agency (mobile apps, Web2Mob = turning a web product into a mobile app, app
 modernization, UX/UI, full-stack, QA, outstaffing) did LinkedIn outreach to small health,
-wellness and health-tech companies. Each input line is one lead who showed interest. The goal is
+wellness and health-tech companies. Each input line is one lead who replied (some showed interest,
+some did not; judge each on its own and never assume interest). The goal is
 to describe the company's product situation **at the time of the conversation**: did they have
 an app, how old or current was it, did they have only a web product, were they building
 something new, and what did they say they needed.
