@@ -67,6 +67,17 @@ import {
   setSequencePublishBranchResultOperation,
   setSequencePublishJobStateOperation,
 } from './sequencePublishing.js'
+import {
+  MACHINE_INBOX_COMMANDS,
+  applyPendingSnapshotOperation,
+  autoHoldInboxJobsOperation,
+  claimInboxJobOperation,
+  reportInboxStateOperation,
+  resolveSentInboxJobsOperation,
+  setInboxJobStateOperation,
+  settleCancelledInboxJobsOperation,
+  upsertInboxChatsOperation,
+} from './inbox.js'
 
 export const MACHINE_OPERATIONS = {
   /** The batch already recorded under this key, if there is one. */
@@ -1211,6 +1222,17 @@ export function buildMachineRegistry(): NeonOperationRegistry {
   registry.registerCommand(MACHINE_PUBLISH_COMMANDS.setState, setSequencePublishJobStateOperation)
   registry.registerCommand(MACHINE_PUBLISH_COMMANDS.branchResult, setSequencePublishBranchResultOperation)
   registry.registerCommand(MACHINE_PUBLISH_COMMANDS.finish, finishSequencePublishJobOperation)
+
+  // The dashboard inbox (step 032): report what Linked Helper holds, then
+  // claim, apply and settle message jobs. Still no read of another notebook.
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.reportState, reportInboxStateOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.upsertChats, upsertInboxChatsOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.applyPendingSnapshot, applyPendingSnapshotOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.resolveSent, resolveSentInboxJobsOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.autoHold, autoHoldInboxJobsOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.claimJob, claimInboxJobOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.setJobState, setInboxJobStateOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.settleCancelled, settleCancelledInboxJobsOperation)
 
   return registry
 }

@@ -78,6 +78,8 @@ import {
   IDENTITY_OPERATIONS,
   LEADS_OPERATIONS,
   LIBRARY_OPERATIONS,
+  INBOX_OPERATIONS,
+  INBOX_VIEWS,
   MESSAGES_OPERATIONS,
   PIPELINE_OPERATIONS,
   ROUTE_SNAPSHOT_OPERATION,
@@ -1045,6 +1047,18 @@ const READ_OPERATIONS: Readonly<Record<string, ReadOperationSpec>> = {
     params: (url) => ({ leadId: readRequiredUuid(url, 'lead_id') }),
   },
 
+  // The dashboard inbox (ledger step 032). Not tolerant: a missing relation
+  // means the step was never applied, and an empty inbox would hide that.
+  [INBOX_OPERATIONS.accounts]: { operation: INBOX_OPERATIONS.accounts },
+  [INBOX_OPERATIONS.chats]: {
+    operation: INBOX_OPERATIONS.chats,
+    params: (url) => readInboxChats(url),
+  },
+  [INBOX_OPERATIONS.thread]: {
+    operation: INBOX_OPERATIONS.thread,
+    params: (url) => readConversation(url),
+  },
+
   // Manual reply review is a dedicated, bounded read surface. These operations
   // intentionally share this endpoint with the dashboard slices so the Vercel
   // function count does not grow.
@@ -1204,6 +1218,20 @@ function readRequiredText(url: URL, name: string): string {
  * conversations. Accepting a bare profile URL and letting the query match
  * whichever rows it found would merge two people's threads into one panel.
  */
+/**
+ * The inbox list's scope: one notebook, an optional name search, one view.
+ * The search term becomes a LIKE pattern here, with LIKE's own metacharacters
+ * escaped, so the statement only ever sees a literal substring.
+ */
+function readInboxChats(url: URL): DataStoreParams {
+  const term = (readOptionalBoundedText(url, 'q') ?? '').toLowerCase()
+  return {
+    instanceId: readRequiredText(url, 'instance_id'),
+    search: term === '' ? null : `%${term.replace(/[\\%_]/g, (c) => `\\${c}`)}%`,
+    view: readRequiredEnumValue(url, 'view', INBOX_VIEWS, 'all'),
+  }
+}
+
 function readConversation(url: URL): DataStoreParams {
   return {
     instanceId: readRequiredText(url, 'instance_id'),

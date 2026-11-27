@@ -449,6 +449,64 @@ function record(value: unknown, field: string): Record<string, unknown> {
 }
 
 /**
+ * One message row, validated. Exported because the inbox snapshot
+ * (`agent.inboxState`) delivers the same rows through the same upsert and must
+ * not grow a second, looser idea of what a message is.
+ */
+export function parseMessageRow(entry: unknown, index: number): MessageRow {
+  const row = record(entry, `messages[${index}]`)
+  const direction = requiredString(row.direction, `messages[${index}].direction`, 10)
+  if (!DIRECTIONS.has(direction)) {
+    fail(`messages[${index}].direction must be 'in' or 'out'`)
+  }
+  // An identity key is never silently truncated the way a headline is: a
+  // shortened `external_id` would adopt or collide against the wrong row.
+  if (
+    typeof row.external_id === 'string' &&
+    row.external_id.trim().length > MAX_EXTERNAL_ID
+  ) {
+    fail(
+      `messages[${index}].external_id must be at most ${MAX_EXTERNAL_ID} characters`,
+    )
+  }
+  const externalId = optionalString(
+    row.external_id,
+    `messages[${index}].external_id`,
+    MAX_EXTERNAL_ID,
+  )
+  const platform = optionalString(
+    row.platform,
+    `messages[${index}].platform`,
+    40,
+  )
+  if (platform !== null && !MESSAGE_PLATFORMS.has(platform)) {
+    fail(
+      `messages[${index}].platform must be one of ${[...MESSAGE_PLATFORMS].join(', ')}`,
+    )
+  }
+  return {
+    campaign_id: optionalString(row.campaign_id, `messages[${index}].campaign_id`, MAX_ID),
+    profile_url: requiredString(
+      row.profile_url,
+      `messages[${index}].profile_url`,
+      MAX_URL,
+    ),
+    direction,
+    body: optionalString(row.body, `messages[${index}].body`, MAX_TEXT),
+    sent_at: requiredInstant(row.sent_at, `messages[${index}].sent_at`),
+    content_hash:
+      optionalString(row.content_hash, `messages[${index}].content_hash`, 128) ?? '',
+    external_id: externalId,
+    platform,
+    message_type: optionalString(
+      row.message_type,
+      `messages[${index}].message_type`,
+      MAX_MESSAGE_TYPE,
+    ),
+  } satisfies MessageRow
+}
+
+/**
  * Parse and normalize the whole payload, or refuse it.
  *
  * Two rules run through this function. Unknown keys are **ignored** rather than
@@ -600,58 +658,7 @@ export function parseIngestPayload(body: unknown): IngestPayload {
     } satisfies LeadRow
   })
 
-  const messages = collection(root.messages, 'messages').map((entry, index) => {
-    const row = record(entry, `messages[${index}]`)
-    const direction = requiredString(row.direction, `messages[${index}].direction`, 10)
-    if (!DIRECTIONS.has(direction)) {
-      fail(`messages[${index}].direction must be 'in' or 'out'`)
-    }
-    // An identity key is never silently truncated the way a headline is: a
-    // shortened `external_id` would adopt or collide against the wrong row.
-    if (
-      typeof row.external_id === 'string' &&
-      row.external_id.trim().length > MAX_EXTERNAL_ID
-    ) {
-      fail(
-        `messages[${index}].external_id must be at most ${MAX_EXTERNAL_ID} characters`,
-      )
-    }
-    const externalId = optionalString(
-      row.external_id,
-      `messages[${index}].external_id`,
-      MAX_EXTERNAL_ID,
-    )
-    const platform = optionalString(
-      row.platform,
-      `messages[${index}].platform`,
-      40,
-    )
-    if (platform !== null && !MESSAGE_PLATFORMS.has(platform)) {
-      fail(
-        `messages[${index}].platform must be one of ${[...MESSAGE_PLATFORMS].join(', ')}`,
-      )
-    }
-    return {
-      campaign_id: optionalString(row.campaign_id, `messages[${index}].campaign_id`, MAX_ID),
-      profile_url: requiredString(
-        row.profile_url,
-        `messages[${index}].profile_url`,
-        MAX_URL,
-      ),
-      direction,
-      body: optionalString(row.body, `messages[${index}].body`, MAX_TEXT),
-      sent_at: requiredInstant(row.sent_at, `messages[${index}].sent_at`),
-      content_hash:
-        optionalString(row.content_hash, `messages[${index}].content_hash`, 128) ?? '',
-      external_id: externalId,
-      platform,
-      message_type: optionalString(
-        row.message_type,
-        `messages[${index}].message_type`,
-        MAX_MESSAGE_TYPE,
-      ),
-    } satisfies MessageRow
-  })
+  const messages = collection(root.messages, 'messages').map(parseMessageRow)
 
   const events = collection(root.events, 'events').map((entry, index) => {
     const row = record(entry, `events[${index}]`)

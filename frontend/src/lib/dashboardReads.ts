@@ -138,6 +138,13 @@ export const REPLY_READ_OPS = {
   reviewHistory: 'replies.reviewHistory',
 } as const
 
+/** The dashboard inbox's reads (ledger step 032). See `lib/inbox.ts`. */
+export const INBOX_READ_OPS = {
+  accounts: 'inbox.accounts',
+  chats: 'inbox.chats',
+  thread: 'inbox.thread',
+} as const
+
 export type RouteSnapshotRoute =
   | 'account'
   | 'campaign'

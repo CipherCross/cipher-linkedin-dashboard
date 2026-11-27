@@ -45,6 +45,15 @@ import {
 
 import { ACTIVITY_OPERATIONS, dailySeriesOperation } from './activity.js'
 import {
+  INBOX_COMMANDS,
+  INBOX_OPERATIONS,
+  createInboxJobOperation,
+  inboxAccountsOperation,
+  inboxChatsOperation,
+  inboxThreadOperation,
+  withdrawInboxJobOperation,
+} from './inbox.js'
+import {
   DASHBOARD_OPERATIONS,
   annotationsTimelineOperation,
   dashboardBootstrapOperation,
@@ -273,6 +282,18 @@ import {
 import { allReplyReviewWriteOperations, REPLY_REVIEW_WRITE_COMMANDS } from './replyReviewWrites.js'
 
 export { ACTIVITY_OPERATIONS, type DailyActivityRow } from './activity.js'
+export {
+  INBOX_COMMANDS,
+  INBOX_OPERATIONS,
+  INBOX_JOB_ACTIONS,
+  INBOX_MAX_BODY,
+  INBOX_VIEWS,
+  type CreatedInboxJob,
+  type InboxAccountRow,
+  type InboxChatRow,
+  type InboxJobAction,
+  type InboxThreadRow,
+} from './inbox.js'
 export {
   AGENT_ADMIN_COMMANDS,
   AGENT_ADMIN_OPERATIONS,
@@ -1005,6 +1026,14 @@ export function buildApplicationRegistry(): NeonOperationRegistry {
   registry.registerCommand(REPLY_REVIEW_WRITE_COMMANDS.saveMutation, allReplyReviewWriteOperations.saveMutationOperation)
   registry.registerCommand(REPLY_REVIEW_WRITE_COMMANDS.activate, allReplyReviewWriteOperations.activateOperation)
 
+  // The dashboard inbox (step 032): three reads, and the two writes a member
+  // has — queue a job for the notebook's agent, or take a queued one back.
+  registry.registerQuery(INBOX_OPERATIONS.accounts, inboxAccountsOperation)
+  registry.registerQuery(INBOX_OPERATIONS.chats, inboxChatsOperation)
+  registry.registerQuery(INBOX_OPERATIONS.thread, inboxThreadOperation)
+  registry.registerCommand(INBOX_COMMANDS.createJob, createInboxJobOperation)
+  registry.registerCommand(INBOX_COMMANDS.withdrawJob, withdrawInboxJobOperation)
+
   // S21's admin half. The machine's own vocabulary is a separate registry on a
   // separate principal (`operations/agentIngest.ts`); what belongs here is only
   // what a signed-in admin performs: mint a credential, retire one, list them.
@@ -1015,6 +1044,7 @@ export function buildApplicationRegistry(): NeonOperationRegistry {
 
 /** Every actor-scoped read the application may perform, for assertions. */
 export const APPLICATION_QUERY_OPERATIONS = [
+  ...Object.values(INBOX_OPERATIONS),
   AGENT_ADMIN_OPERATIONS.credentialDirectory,
   IDENTITY_OPERATIONS.teamRoster,
   ACTIVITY_OPERATIONS.dailySeries,
@@ -1113,6 +1143,7 @@ export const APPLICATION_QUERY_OPERATIONS = [
  * writes; the rest are S14's business writes.
  */
 export const APPLICATION_COMMAND_OPERATIONS = [
+  ...Object.values(INBOX_COMMANDS),
   AGENT_ADMIN_COMMANDS.issueCredential,
   AGENT_ADMIN_COMMANDS.revokeCredential,
   IDENTITY_ADMIN_COMMANDS.invite,

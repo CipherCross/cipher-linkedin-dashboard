@@ -55,6 +55,7 @@ import {
   resolvePhotoPath,
   routeSnapshotRequest,
   REPLY_READ_OPS,
+  INBOX_READ_OPS,
 } from '../src/lib/dashboardReads'
 import type { ApiFetch, ReadPage } from '../src/lib/dashboardReads'
 
@@ -121,7 +122,7 @@ const WATERMARK = '2026-08-06T09:58:00.000Z'
 
 describe('the read vocabulary', () => {
   it('every allowlisted read has a caller, and every caller is allowlisted', () => {
-    const called = [...new Set([...Object.values(READ_OPS), ...Object.values(REPLY_READ_OPS)])].sort()
+    const called = [...new Set([...Object.values(READ_OPS), ...Object.values(REPLY_READ_OPS), ...Object.values(INBOX_READ_OPS)])].sort()
     const allowlisted = [...READ_OPERATION_NAMES].sort()
     expect(called).toEqual(allowlisted)
   })

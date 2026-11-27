@@ -136,6 +136,12 @@ import { coachPlaybookOperation } from '../api/_lib/data/operations/aiWrites.js'
 import { routeSnapshotOperation } from '../api/_lib/data/operations/routeSnapshots.js'
 import { sequenceHubOperation } from '../api/_lib/data/operations/sequenceHub.js'
 import {
+  INBOX_OPERATIONS,
+  inboxAccountsOperation,
+  inboxChatsOperation,
+  inboxThreadOperation,
+} from '../api/_lib/data/operations/inbox.js'
+import {
   REPLY_REVIEW_OPERATIONS,
   allReplyReviewOperations,
 } from '../api/_lib/data/operations/replyReviews.js'
@@ -181,6 +187,9 @@ type Slice = ReadonlyArray<
 
 /** Every read the dispatching endpoint offers, paired with its definition. */
 const READ_SLICE = [
+  [INBOX_OPERATIONS.accounts, inspectable(inboxAccountsOperation)],
+  [INBOX_OPERATIONS.chats, inspectable(inboxChatsOperation)],
+  [INBOX_OPERATIONS.thread, inspectable(inboxThreadOperation)],
   [DASHBOARD_OPERATIONS.bootstrap, dashboardBootstrapOperation],
   [DASHBOARD_OPERATIONS.overviewSystemTotals, overviewSystemTotalsOperation],
   [DASHBOARD_OPERATIONS.overviewPerformance, overviewPerformanceOperation],
@@ -265,7 +274,7 @@ const ROSTER_READING = [
 ] as readonly string[]
 
 describe('the dispatching read endpoint offers exactly the slice', () => {
-  it('allowlists thirty-eight reads and no more', () => {
+  it('allowlists forty-one reads and no more', () => {
     // Spelled out rather than derived from the same constants the endpoint
     // builds its allowlist from: a widening should have to edit this line.
     //
@@ -276,6 +285,8 @@ describe('the dispatching read endpoint offers exactly the slice', () => {
     // the last two page-local reads. Deliberately edited each time, and this is
     // the record of it: the number in a test name is the cheapest possible
     // tripwire on the surface area of the whole read path.
+    //
+    // *Forty-one* since the dashboard inbox (ledger step 032) added its three.
     expect([...READ_OPERATION_NAMES].sort()).toEqual([
       'activity.dailySeries',
       'annotations.timeline',
@@ -301,6 +312,9 @@ describe('the dispatching read endpoint offers exactly the slice', () => {
       'icp.personas',
       'icp.profiles',
       'identity.teamRoster',
+      'inbox.accounts',
+      'inbox.chats',
+      'inbox.thread',
       'instances.overview',
       'leads.directory',
       'leads.notes',

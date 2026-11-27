@@ -29,6 +29,7 @@ import {
   neonSaveReplyReview,
   neonSetReplyWorkflow,
 } from './_lib/neonReplyReviewWrites.js'
+import { INBOX_ACTIONS, handleInboxAction } from './_lib/inboxWrites.js'
 import type {
   ActivateManualReplyReviewRequest,
   SaveReplyReviewRequest,
@@ -415,6 +416,12 @@ async function handle(req: Request): Promise<Response> {
       },
       410,
     )
+  }
+
+  // The dashboard inbox: queue a change for a Linked Helper chat, or take a
+  // queued one back. Any active member — answering leads is the SDR's job.
+  if (typeof payload.action === 'string' && INBOX_ACTIONS.has(payload.action)) {
+    return handleInboxAction(req, payload)
   }
 
   if (payload.action === 'save_reply_review') return neonSaveReplyReview(req, payload as unknown as SaveReplyReviewRequest)
