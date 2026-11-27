@@ -50,10 +50,15 @@ Sending was switched on for all four notebooks on 2026-11-27 (owner's decision, 
 the test in section 1): `inbox_send_enabled: true` in each `instances.config`. All four
 report capable, with the six LH methods measured present. **None of them reports a runner
 status** — the agent does not find `Idle` in the window title on these builds (section 1,
-item 6) — so every guard treats the runner as busy: "Send now" works, but a chat's first
-message scheduled for later waits as `LH_RUNNER_BUSY` until it expires after 12 hours,
-unless `inbox_schedule_when_busy` is set. Either set that key or teach the agent where
-this LH build shows its status. To switch sending off again, set the key to false.
+item 6) — so every guard treats the runner as busy. Without more, a chat's first message scheduled
+for later would wait as `LH_RUNNER_BUSY` until it expired, so `inbox_schedule_when_busy:
+true` was set on all four the same day (owner's decision). The accepted risk: LH gives a
+chat's first pending message `start_at = now` before our time is applied in the same
+call, so a working runner could send it early. The read-back would not catch that — the
+message would simply be gone and reported sent. The other guard still applies: nothing
+touches a chat within 60 seconds of its send time. The proper fix is to find where these
+LH builds show the runner status and drop the key again. To switch sending off, set
+`inbox_send_enabled` to false.
 
 Still to do:
 
