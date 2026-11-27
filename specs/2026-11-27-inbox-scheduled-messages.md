@@ -6,8 +6,8 @@ is not done. Delete it when the list is empty.
 
 The write path into Linked Helper has **never run against a real LH**. Everything the
 agent calls was read out of LH 2.140.18's source (`ChatPendingMessagesSource`) and is
-exercised against a fake with the same semantics. Sending stays off on every notebook
-(`inbox_send_enabled` defaults to false) until the test below passes on one.
+exercised against a fake with the same semantics. Sending is nevertheless on for all
+four notebooks (see section 2), so the first real message is that test.
 
 ## 1. End-to-end test on a test chat (before enabling sending anywhere)
 
@@ -46,13 +46,21 @@ pushed and deployed, the three inbox reads run against production, and agent 1.3
 published and verified with the notebooks' public key. Every notebook reports chats and
 pending messages read-only; sending is off everywhere.
 
+Sending was switched on for all four notebooks on 2026-11-27 (owner's decision, before
+the test in section 1): `inbox_send_enabled: true` in each `instances.config`. All four
+report capable, with the six LH methods measured present. **None of them reports a runner
+status** — the agent does not find `Idle` in the window title on these builds (section 1,
+item 6) — so every guard treats the runner as busy: "Send now" works, but a chat's first
+message scheduled for later waits as `LH_RUNNER_BUSY` until it expires after 12 hours,
+unless `inbox_schedule_when_busy` is set. Either set that key or teach the agent where
+this LH build shows its status. To switch sending off again, set the key to false.
+
 Still to do:
 
 1. Promote 032 into `PROTECTED_PATHS` / `IMMUTABLE_BASELINE` in the next session (the
    convention: the session after the one that applied it).
-2. Run section 1 on one notebook, then switch `inbox_send_enabled` on per notebook from
-   the Health page (Advanced). A notebook without the two-minute publish task reports
-   only with each 30-minute sync and never applies a job.
+2. Run section 1 on one notebook with a test chat; it is still the only proof that LH
+   sends at the stored time. Sending is already on.
 3. uitop: apply ledger steps up to 032 there before it gets this build (it deploys by
    hand).
 
