@@ -182,7 +182,12 @@ export function parseInboxStatePayload(body: Record<string, unknown>): InboxStat
     fullChats: body.full_chats === true,
     chats,
     pending,
-    messages: rawMessages.map(parseMessageRow),
+    // No campaign attribution on this path. The agent's chat-to-campaign guess
+    // can name a campaign the dashboard never received (one the sync excludes,
+    // such as the conversation tracker's), and `messages.campaign_id` is a
+    // foreign key: one such row failed notebook-1's whole snapshot. The upsert
+    // COALESCEs the column, so NULL here never erases what a sync attributed.
+    messages: rawMessages.map(parseMessageRow).map((row) => ({ ...row, campaign_id: null })),
   }
 }
 

@@ -95,7 +95,8 @@ const CHAT = {
   li_thread_id: '2-abc==', last_message_at: '2026-11-27T12:30:00Z', lh_last_checked_at: '2026-11-27T12:35:00Z',
 }
 const message = (direction: 'in' | 'out', body: string, sentAt: string, id: string) => ({
-  campaign_id: null, profile_url: PROFILE, direction, body, sent_at: sentAt,
+  // A campaign the dashboard never received: the snapshot must not fail on it.
+  campaign_id: `${INSTANCE}:999`, profile_url: PROFILE, direction, body, sent_at: sentAt,
   content_hash: `hash-${id}`, external_id: `li:${RUN}-${id}`, platform: 'linkedin', message_type: 'DEFAULT',
 })
 const pendingRow = (createdAt: string, overrides: Record<string, unknown> = {}) => ({

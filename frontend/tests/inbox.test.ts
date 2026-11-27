@@ -76,12 +76,13 @@ describe('a notebook snapshot', () => {
       agent_version: '1.31.0', capability, full_chats: true,
       chats: [{ chat_id: '1551', profile_url: ' https://www.linkedin.com/in/tiara ', lead_person_id: 9, platform: null, li_thread_id: '2-abc==', last_message_at: '2026-11-27T12:30:00+01:00' }],
       pending: [{ pending_id: 1, chat_id: 1551, body: 'x'.repeat(INBOX_MAX_BODY + 50), lh_created_at: '2026-11-27T12:40:00Z', task_status: 'scheduled' }],
-      messages: [{ profile_url: 'https://www.linkedin.com/in/tiara', direction: 'out', body: 'Hi', sent_at: '2026-11-27T12:41:00Z', external_id: 'li:1' }],
+      messages: [{ campaign_id: 'notebook-2:77', profile_url: 'https://www.linkedin.com/in/tiara', direction: 'out', body: 'Hi', sent_at: '2026-11-27T12:41:00Z', external_id: 'li:1' }],
     })
     expect(parsed.capabilityJson).toBe('{"scheduleChats":true,"evil":false}')
     expect(parsed.chats[0]).toMatchObject({ chat_id: 1551, profile_url: 'https://www.linkedin.com/in/tiara', last_message_at: '2026-11-27T11:30:00.000Z', lh_last_checked_at: null })
     expect((parsed.pending![0] as { body: string }).body).toHaveLength(INBOX_MAX_BODY)
     expect(parsed.messages).toHaveLength(1)
+    expect(parsed.messages[0]).toMatchObject({ campaign_id: null, external_id: 'li:1' })
     expect([parsed.liAccountId, parsed.ownerPersonId, parsed.fullChats]).toEqual(['1', '46', true])
   })
 
