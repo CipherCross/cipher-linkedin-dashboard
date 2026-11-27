@@ -440,8 +440,8 @@ check('manifest still declares the seven-role bootstrap dependency',
   Array.isArray(manifest.role_bootstrap?.required_roles)
   && manifest.role_bootstrap.required_roles.length === 7
   && manifest.role_bootstrap.is_ledger_step === false);
-check('manifest declares thirty-one steps in order 1 -> 2 -> ... -> 31',
-  manifest.steps.length === 31 && manifest.steps.every((s, i) => s.step === i + 1));
+check('manifest declares thirty-two steps in order 1 -> 2 -> ... -> 32',
+  manifest.steps.length === 32 && manifest.steps.every((s, i) => s.step === i + 1));
 
 const contactsStep = manifest.steps.find((s) => s.step === 22);
 const contactsSql = readFileSync(join(BASELINE_DIR, '022_conversation_contacts.sql'), 'utf8')
@@ -676,6 +676,37 @@ check('step 031 never re-points a manual link and deletes nothing',
   /where link\.method = 'contact_slug'/.test(linkRefreshSql) && !/\bdelete\b/i.test(linkRefreshSql));
 check('step 031 changes no table, policy or other grant',
   !/\b(CREATE|ALTER|DROP) (TABLE|POLICY|VIEW|INDEX|TRIGGER)\b/i.test(linkRefreshSql) && !/\bREVOKE\b(?![^;]*refresh_lead_company_links)/.test(linkRefreshSql));
+
+const inboxStep = manifest.steps.find((s) => s.step === 32);
+const inboxPath = join(BASELINE_DIR, '032_inbox_scheduled_messages.sql');
+const inboxSql = stripComments('032_inbox_scheduled_messages.sql', readFileSync(inboxPath, 'utf8'));
+const INBOX_TABLES = ['lh_inbox_state', 'lh_chats', 'lh_pending_messages', 'lh_message_jobs'];
+check('manifest declares step 032 inbox and scheduled messages',
+  inboxStep?.artifact === '032_inbox_scheduled_messages.sql' && inboxStep.owner_role_entered_by === 'artifact');
+check('step 032 manifest digest matches its artifact',
+  inboxStep?.sha256 === sha256(inboxPath), `manifest ${inboxStep?.sha256}, disk ${sha256(inboxPath)}`);
+check('step 032 runs as app_owner and returns to the session role',
+  /^\s*SET ROLE app_owner;/m.test(inboxSql) && /RESET ROLE;\s*$/.test(inboxSql));
+check('step 032 enables RLS on every new table',
+  INBOX_TABLES.every((t) => new RegExp(`ALTER TABLE public\\.${t} ENABLE ROW LEVEL SECURITY`).test(inboxSql)));
+check('step 032 scopes every machine policy to the credential\'s own instance',
+  (inboxSql.match(/CREATE POLICY [\s\S]*?;/g) ?? [])
+    .filter((policy) => /TO app_machine/.test(policy))
+    .every((policy) => /instance_id = public\.machine_actor_instance\(\)/.test(policy))
+  && (inboxSql.match(/CREATE POLICY [\s\S]*?;/g) ?? []).filter((policy) => /TO app_machine/.test(policy)).length === 6);
+check('step 032 lets a notebook INSERT only an auto-hold unschedule into the queue',
+  /CREATE POLICY lh_message_jobs_machine_auto_hold ON public\.lh_message_jobs\s+FOR INSERT TO app_machine[\s\S]*?origin = 'auto_hold'[\s\S]*?action = 'unschedule'[\s\S]*?status = 'queued'\);/.test(inboxSql));
+check('step 032 lets a member queue only in their own name and withdraw only a queued job',
+  /CREATE POLICY lh_message_jobs_member_insert[\s\S]*?is_active_team_member\(\)[\s\S]*?origin = 'member'[\s\S]*?created_by = CASE[\s\S]*?app\.actor_id/.test(inboxSql)
+  && /CREATE POLICY lh_message_jobs_member_withdraw[\s\S]*?USING \(public\.is_active_team_member\(\) AND status = 'queued'\)\s+WITH CHECK \(public\.is_active_team_member\(\) AND status = 'cancelled'\);/.test(inboxSql)
+  && /GRANT UPDATE \(status, finished_at\) ON TABLE public\.lh_message_jobs TO app_runtime;/.test(inboxSql));
+check('step 032 keeps one open job per chat',
+  /CREATE UNIQUE INDEX lh_message_jobs_one_open_per_chat\s+ON public\.lh_message_jobs \(instance_id, chat_id\)\s+WHERE status IN \('queued', 'claimed'\);/.test(inboxSql));
+check('step 032 grants no DELETE, no TRUNCATE and nothing to the AI sandbox',
+  !/GRANT[^;]*\b(DELETE|TRUNCATE)\b/i.test(inboxSql) && !/app_ai_runner|app_system/.test(inboxSql));
+check('step 032 writes no rows and changes no existing table',
+  !/\bINSERT INTO\b|\bUPDATE public\.|\bDELETE FROM\b/i.test(inboxSql)
+  && (inboxSql.match(/ALTER TABLE public\.(\w+)/g) ?? []).every((m) => INBOX_TABLES.some((t) => m.endsWith(t))));
 
 const activationFixStep = manifest.steps.find((s) => s.step === 18);
 const activationFixPath = join(BASELINE_DIR, '018_manual_reply_review_activation_fix.sql');

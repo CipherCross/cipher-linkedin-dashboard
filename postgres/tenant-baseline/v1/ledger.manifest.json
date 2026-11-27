@@ -347,6 +347,14 @@
       "owner_role_entered_by": "artifact",
       "session": "companies-countries",
       "description": "Adds refresh_lead_company_links(), a SECURITY DEFINER function owned by app_owner that authorizes its caller once (an active team member or the system actor) and re-derives the 'contact_slug' lead_company_links from the Airtable mirror with step 030's rule, never touching manual links and deleting nothing. Replaces the caller-run refresh whose per-row RLS checks exceeded the runtime statement timeout. EXECUTE only for app_runtime and app_system; no table, grant or policy change."
+    },
+    {
+      "step": 32,
+      "artifact": "032_inbox_scheduled_messages.sql",
+      "sha256": "0f39df4a087e48c3660278db7e31abba04f44063c654710ba334fd0e7c7f5915",
+      "owner_role_entered_by": "artifact",
+      "session": "inbox-scheduled-messages",
+      "description": "Adds the dashboard inbox and the scheduled-message queue: lh_inbox_state (per notebook: can its Linked Helper build take message jobs, runner status, last report), lh_chats (LH's canonical chat id and lead person id per thread), lh_pending_messages (mirror of LH's written-not-yet-sent messages and the chat's send task; a row no longer reported gets gone_at; identified by pending id plus LH creation time) and lh_message_jobs (leased queue dashboard -> agent: schedule, reschedule, unschedule, edit, cancel_message, cancel_chat; one open job per chat). RLS: active members read all four and may INSERT a job in their own name or withdraw a queued one; app_machine reads and writes only its own instance and may INSERT only an 'unschedule' with origin 'auto_hold'. No DELETE anywhere, no AI sandbox access, no change to any existing object."
     }
   ]
 }
