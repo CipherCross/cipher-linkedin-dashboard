@@ -23,6 +23,7 @@ python3 -m py_compile sync-agent/agent.py   # never ship a build that can't pars
 # versions behind while only the transport tests guarded releases.
 if [ -x sync-agent/.venv/bin/python3 ]; then
   sync-agent/.venv/bin/python3 sync-agent/tests/test_ingest_transport.py
+  sync-agent/.venv/bin/python3 sync-agent/tests/test_inbox.py
   sync-agent/.venv/bin/python3 sync-agent/tests/test_installers.py
 else
   echo "WARNING: sync-agent/.venv is missing — agent tests NOT run" >&2

@@ -126,6 +126,29 @@ ingest_token: "lha.<credential-uuid>.<secret>"
 #   start: "09:00"
 #   end: "18:00"
 
+# --- Dashboard inbox ---------------------------------------------------------
+# The dashboard shows this account's conversations and lets a team member write
+# to a lead and pick when the message goes out. Linked Helper sends it: the
+# agent hands LH a "pending message" and a start time through LH's own API, and
+# LH's runner sends it at that time (so the runner has to be running).
+#
+# Reading needs nothing: chats and pending messages are reported with every sync
+# and by the two-minute task. Sending needs ALL of:
+#   1. inbox_send_enabled: true      (below, or remotely from the Health page)
+#   2. the lh2_publish profile on THIS notebook with enable_cdp_adapter: true
+#      and the cdp_security_ack — the same local gates the publisher uses
+#   3. an LH build that still has the six pending-message methods (measured)
+# The agent never writes lh.db; every change is read back before it is reported.
+#
+# All three keys are also settable remotely from the Health page.
+# inbox_sync: true                   # false = report nothing about the inbox
+# inbox_send_enabled: false          # nothing is sent unless this is true
+# inbox_schedule_when_busy: false    # true = schedule a chat's first message even
+#                                    # while the LH runner is working (default:
+#                                    # wait for Idle, so it cannot go out early)
+#
+# Run one cycle by hand (report + apply queued jobs):  python3 agent.py message-once
+
 # LH2 campaign ids this notebook must NEVER sync (test campaigns, etc.).
 # Archiving in LH2 is not enough — archived campaigns stay in lh.db and would
 # be re-created on the dashboard on the next sync. Also settable remotely from the

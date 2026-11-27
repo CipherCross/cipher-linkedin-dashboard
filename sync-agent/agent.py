@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import requests
 import yaml
 
-AGENT_VERSION = "1.31.0"
+AGENT_VERSION = "1.32.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Timezone applied to timezone-NAIVE timestamps parsed from LH2 (epoch values are
@@ -1895,7 +1895,22 @@ def _run_publish_canary(cfg, profile, probe, publisher):
 
 
 def cmd_publish_once(args):
-    cfg = load_config()
+    """The two-minute task: the publisher's own pass, then the dashboard inbox.
+
+    The inbox cycle runs whatever the publisher did — a blocked publish contract
+    or an empty queue is the normal case and must not stop messages. It never
+    raises, and it runs after a `sys.exit` from the publisher too."""
+    cfg = None
+    try:
+        cfg = load_config()
+        _publish_once(cfg)
+    finally:
+        if cfg is not None and machine_configured(cfg):
+            run_inbox_cycle(inbox_flags_for_publish_task(cfg), apply_jobs=True,
+                            label="inbox")
+
+
+def _publish_once(cfg):
     set_local_tz(cfg)
     if not machine_configured(cfg):
         sys.exit("publish-once requires ingest_url and a machine credential")
@@ -3092,6 +3107,13 @@ REMOTE_CONFIG_KEYS = {
     # keeps both halves saying the same number.
     "tracker_enabled", "tracker_refresh_after_days", "tracker_max_per_day",
     "tracker_hours", "tracker_campaign_name",
+    # Dashboard inbox. `inbox_sync` (default on) only reports chats and pending
+    # messages. `inbox_send_enabled` (default OFF) lets the two-minute task apply
+    # message jobs through Linked Helper; it is not enough on its own — the
+    # local `lh2_publish` CDP gates must be set on the notebook too.
+    # `inbox_schedule_when_busy` lifts the "wait for an idle runner" rule for a
+    # chat's first scheduled message.
+    "inbox_sync", "inbox_send_enabled", "inbox_schedule_when_busy",
 }
 
 # Keys a remote blob may NEVER set, whatever the allowlist above says: the
@@ -5893,6 +5915,7 @@ def cmd_sync(args):
             "; ".join(warnings)[:500], owner)
         tracker.refresh(dry_run=True)
         tracker.print_report()
+        print_inbox_dry_run(cfg)
         if warnings:
             print("\nWARNING: a real sync would report status 'partial' — "
                   "these sections failed and returned empty:")
@@ -5966,6 +5989,9 @@ def sync_machine_only(cfg, instance_id, tracker=None, warnings=None):
     # own data is safely delivered.
     tracker.refresh()
     notify_new_replies(cfg)
+    # The dashboard inbox's full chat list travels with every sync; pending
+    # messages and jobs are the two-minute task's. Swallows everything.
+    run_inbox_cycle(cfg, apply_jobs=False, full_chats=True)
     if cfg.get("sync_photos"):
         print("photo sync: not available on the ingest gateway path — "
               "sync_photos is ignored")
@@ -6179,6 +6205,929 @@ def cmd_ingest_csv(args):
 
 # ---------------------------------------------------------------- main
 
+# ============================== dashboard inbox ==============================
+# The dashboard shows this notebook's conversations and lets a team member write
+# to a lead and choose when the message goes out. Linked Helper does the
+# sending: the agent hands it a "pending message" and a start time through LH's
+# own renderer API (CDP), exactly what LH's Inbox UI calls, and LH's runner
+# sends it when the time comes.
+#
+# Three rules shape everything below:
+#
+#   * lh.db is opened read-only, always. Every write goes through LH's API,
+#     because LH keeps the database open and maintains its own *_versions
+#     tables; a row written behind its back is a row it does not know about.
+#   * Every write is read back from lh.db before it is reported. The dashboard
+#     is told "scheduled" only when the pending row and the task say so.
+#   * A write that might race LH's runner is postponed, not attempted. The
+#     gateway hands the job back on the next pass.
+#
+# Reading (chats, pending messages) needs nothing but the database and runs on
+# every notebook. Writing needs `inbox_send_enabled: true` (remote config) AND
+# the local CDP gates the publisher already uses (`lh2_publish.enable_cdp_adapter`
+# + `cdp_security_ack`), AND a build that still has the methods called below.
+
+INBOX_STATE_OP = "agent.inboxState"
+INBOX_CLAIM_OP = "agent.messageClaim"
+INBOX_JOB_STATE_OP = "agent.messageState"
+INBOX_TASK_TYPE = "sendChatPendingMessages"
+INBOX_STATE_FILENAME = "inbox_state.json"
+
+# The gateway's caps (`frontend/api/_lib/agent/inboxOps.ts`), restated so an
+# oversized snapshot is cut here instead of refused there. Pinned by the tests.
+INBOX_STATE_MAX_BYTES = 2_000_000
+INBOX_STATE_MAX_CHATS = 5_000
+INBOX_STATE_MAX_PENDING = 2_000
+INBOX_STATE_MAX_MESSAGES = 2_000
+INBOX_MAX_BODY = 8_000
+INBOX_CHATS_PER_POST = 2_000
+INBOX_MESSAGES_BYTES = 1_000_000
+
+# LH's runner picks a task whose start_at has passed. Touching a task this
+# close to its start (while the runner is not idle) could edit a message half
+# way through being sent.
+INBOX_BUSY_GUARD_SECONDS = 60
+INBOX_READBACK_TOLERANCE_SECONDS = 2
+INBOX_JOBS_PER_RUN = 5
+# A chat that had a pending message keeps its recent messages in the snapshot
+# for this long, so the sent message reaches the dashboard without waiting for
+# the 30-minute sync.
+INBOX_WATCH_SECONDS = 48 * 3600
+INBOX_CDP_TIMEOUT = 20
+# An unchanged snapshot is re-sent this often, to keep the gateway's "reported
+# within ten minutes" rule satisfied without posting every two minutes.
+INBOX_REPORT_SECONDS = 480
+# The two-minute task reads the remote inbox flags at most this often.
+INBOX_REMOTE_FLAGS_SECONDS = 600
+INBOX_REMOTE_FLAGS = ("inbox_sync", "inbox_send_enabled", "inbox_schedule_when_busy")
+
+INBOX_REQUIRED_SCHEMA = {
+    "chats": ("id", "type"),
+    "chat_participants": ("id", "chat_id", "person_id"),
+    "pending_messages": ("id", "chat_id", "person_id", "text", "created_at"),
+    "tasks": ("id", "type", "status", "start_at"),
+    "task_chat": ("task_id", "chat_id"),
+}
+INBOX_REQUIRED_METHODS = (
+    "createPendingMessage", "scheduleChats", "unscheduleChats", "setText",
+    "deleteById", "updateRealPrevMessageIdOfHeadPendingMessage",
+)
+INBOX_JOB_ACTIONS = ("schedule", "reschedule", "unschedule", "edit",
+                     "cancel_message", "cancel_chat")
+
+INBOX_PROBE_EXPRESSION = """(() => {
+  const src = window.mainWindowService?.mainWindow?.source;
+  const cpm = src?.people?.chatPendingMessages;
+  return {
+    createPendingMessage: typeof cpm?.createPendingMessage,
+    scheduleChats: typeof cpm?.scheduleChats,
+    unscheduleChats: typeof cpm?.unscheduleChats,
+    setText: typeof cpm?.setText,
+    deleteById: typeof cpm?.deleteById,
+    updateRealPrevMessageIdOfHeadPendingMessage: typeof cpm?.updateRealPrevMessageIdOfHeadPendingMessage,
+    title: String(document.title || '')
+  };
+})()"""
+
+
+def inbox_state_path():
+    """Machine-local bookkeeping (which chats to keep watching, the digest of the
+    last chat list delivered). Beside agent.py, never in config.yaml."""
+    return os.path.join(HERE, INBOX_STATE_FILENAME)
+
+
+def inbox_schema_ready(con):
+    """True when this LH build has every table and column the inbox reads."""
+    return all(set(columns) <= _sqlite_columns(con, table)
+               for table, columns in INBOX_REQUIRED_SCHEMA.items())
+
+
+def _inbox_instant(value):
+    """A stored or received timestamp as an aware datetime, or None."""
+    text = iso(value)
+    if not text:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _inbox_iso(moment):
+    """The one wire format for an instant: UTC, milliseconds, `Z` — what LH
+    itself stores in tasks.start_at."""
+    moment = moment.astimezone(dt.timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z"
+
+
+def _inbox_same_instant(left, right, tolerance=0.002):
+    a, b = _inbox_instant(left), _inbox_instant(right)
+    return a is not None and b is not None and abs((a - b).total_seconds()) <= tolerance
+
+
+def _inbox_text_key(text):
+    return " ".join(str(text or "").split()).lower()
+
+
+def inbox_runner_status(title):
+    """The LH runner's status as the window title shows it.
+
+    The title ends with the status between pipes (`… | Idle | …`). 'Idle' is the
+    only value that means "nothing is being sent right now"; anything else —
+    including a title we cannot read — is treated as busy by every guard."""
+    parts = [part.strip() for part in str(title or "").split("|") if part.strip()]
+    if any(part.lower() == "idle" for part in parts):
+        return "Idle"
+    if len(parts) >= 2:
+        return " | ".join(parts[1:])[:80]
+    return None
+
+
+def extract_inbox_chats(con, own_id):
+    """One row per canonical one-to-one chat of the regular LinkedIn inbox.
+
+    Keyed the same way the conversation feed is — the lead's ONE slug
+    (`PEI_ONE_SLUG_SQL`) — so a chat row and its messages share a thread key.
+    Optional tables (thread id, last-message cursor, last-check date) are read
+    only where this build has them. Sales Navigator and Recruiter chats are left
+    out: pending messages are a feature of the regular inbox."""
+    chats = _sqlite_columns(con, "chats")
+    thread = ("(SELECT e.external_id FROM chat_external_ids e WHERE e.chat_id = c.id LIMIT 1)"
+              if {"chat_id", "external_id"} <= _sqlite_columns(con, "chat_external_ids") else "NULL")
+    cursor = _sqlite_columns(con, "chat_messages_cursor")
+    last_at = ("(SELECT k.message_send_at FROM chat_messages_cursor k WHERE k.chat_id = c.id"
+               " AND k.is_point_to_last_message = 1 LIMIT 1)"
+               if {"chat_id", "message_send_at", "is_point_to_last_message"} <= cursor else "NULL")
+    checked = ("(SELECT x.last_check_date FROM chat_meta x WHERE x.chat_id = c.id LIMIT 1)"
+               if {"chat_id", "last_check_date"} <= _sqlite_columns(con, "chat_meta") else "NULL")
+    canonical = "AND c.id = c.original_id" if "original_id" in chats else ""
+    platform = "c.platform" if "platform" in chats else "NULL"
+    sql = f"""
+    SELECT c.id AS chat_id, {platform} AS platform, lead.person_id AS lead_person_id,
+           pei.external_id AS slug, {thread} AS li_thread_id,
+           {last_at} AS last_message_at, {checked} AS lh_last_checked_at
+    FROM chats c
+    JOIN chat_participants lead ON lead.chat_id = c.id AND lead.person_id <> ?
+    JOIN {PEI_ONE_SLUG_SQL} pei ON pei.person_id = lead.person_id
+    WHERE c.type = '{CHAT_ONE_TO_ONE}' {canonical}
+    ORDER BY c.id
+    """
+    by_slug = {}
+    seen = set()
+    for row in con.execute(sql, (own_id,)).fetchall():
+        chat_id = row["chat_id"]
+        if chat_id in seen or not row["slug"]:
+            continue
+        seen.add(chat_id)
+        mapped = _chat_platform(row["platform"])
+        if mapped not in (None, "linkedin"):
+            continue
+        item = {
+            "chat_id": int(chat_id),
+            "profile_url": LINKEDIN_IN_PREFIX + str(row["slug"]),
+            "lead_person_id": int(row["lead_person_id"]),
+            "platform": mapped,
+            "li_thread_id": (str(row["li_thread_id"])[:300] if row["li_thread_id"] else None),
+            "last_message_at": iso(row["last_message_at"]),
+            "lh_last_checked_at": iso(row["lh_last_checked_at"]),
+        }
+        # Two canonical chats with one person: keep the one talked in last.
+        previous = by_slug.get(item["profile_url"])
+        if previous is None or ((item["last_message_at"] or ""), item["chat_id"]) > (
+                (previous["last_message_at"] or ""), previous["chat_id"]):
+            by_slug[item["profile_url"]] = item
+    return sorted(by_slug.values(), key=lambda item: item["chat_id"])
+
+
+def extract_inbox_pending(con):
+    """Every message written in LH and not yet sent, with its chat's send task.
+
+    A FULL snapshot by design: the gateway marks whatever is missing as gone
+    (sent, or deleted in LH). `created_at` is part of a pending message's
+    identity upstream, because LH reuses the id once the row is sent."""
+    columns = _sqlite_columns(con, "pending_messages")
+    prev = "pm.prev_message_id" if "prev_message_id" in columns else "NULL"
+    updated = "pm.updated_at" if "updated_at" in columns else "NULL"
+    error = ("(SELECT te.message FROM task_errors te WHERE te.task_id = t.id"
+             " ORDER BY te.rowid DESC LIMIT 1)"
+             if {"task_id", "message"} <= _sqlite_columns(con, "task_errors") else "NULL")
+    sql = f"""
+    SELECT pm.id AS pending_id, pm.chat_id AS chat_id, pm.person_id AS receiver_person_id,
+           {prev} AS prev_message_id, pm.text AS text, pm.created_at AS created_at,
+           {updated} AS updated_at, t.id AS task_id, t.status AS task_status,
+           t.start_at AS task_start_at, {error} AS last_error
+    FROM pending_messages pm
+    LEFT JOIN (
+      SELECT tc.chat_id AS chat_id, t0.id AS id, t0.status AS status, t0.start_at AS start_at
+      FROM task_chat tc JOIN tasks t0 ON t0.id = tc.task_id
+      WHERE t0.type = '{INBOX_TASK_TYPE}'
+    ) t ON t.chat_id = pm.chat_id
+    ORDER BY pm.chat_id, pm.created_at, pm.id
+    """
+    out = []
+    seen = set()
+    for row in con.execute(sql).fetchall():
+        if row["pending_id"] in seen:
+            continue
+        seen.add(row["pending_id"])
+        out.append({
+            "pending_id": int(row["pending_id"]),
+            "chat_id": int(row["chat_id"]),
+            "receiver_person_id": row["receiver_person_id"],
+            "body": str(row["text"] or "")[:INBOX_MAX_BODY],
+            "prev_pending_id": row["prev_message_id"],
+            "lh_created_at": iso(row["created_at"]) or "1970-01-01T00:00:00+00:00",
+            "lh_updated_at": iso(row["updated_at"]),
+            "task_id": row["task_id"],
+            "task_status": (str(row["task_status"])[:40] if row["task_status"] else None),
+            "task_start_at": iso(row["task_start_at"]),
+            "last_error": (str(row["last_error"])[:2000] if row["last_error"] else None),
+        })
+    return out
+
+
+def probe_inbox_runtime(profile):
+    """Read-only: which pending-message methods this LH build exposes, and what
+    its runner is doing. Calls nothing that changes LH."""
+    target = discover_cdp_target(profile, measure=True)
+    client = None
+    try:
+        client = CdpClient(target["_websocket_url"])
+        value = client.evaluate(INBOX_PROBE_EXPRESSION)
+    finally:
+        if client:
+            client.close()
+    if not isinstance(value, dict):
+        raise CdpError("CDP_PROBE_RESULT_INVALID")
+    return {
+        "methods": {name: value.get(name) == "function" for name in INBOX_REQUIRED_METHODS},
+        "runner_status": inbox_runner_status(value.get("title") or target.get("target_title")),
+        "cdp_port": target.get("cdp_port"),
+    }
+
+
+def inbox_capability(cfg, con, own_id, probe=None):
+    """Can this notebook take message jobs right now, and if not, why not.
+
+    Every refusal has its own code, because the dashboard shows it: an SDR who
+    cannot send needs to know whether to ask an admin to enable sending or to
+    start Linked Helper. No CDP connection is made unless sending is enabled."""
+    result = {"capable": False, "error_code": None, "methods": {},
+              "runner_status": None, "li_account_id": None,
+              "owner_person_id": own_id, "_profile": None}
+    if not inbox_schema_ready(con):
+        result["error_code"] = "INBOX_SCHEMA_UNREADABLE"
+        return result
+    if own_id is None:
+        result["error_code"] = "INBOX_OWN_PERSON_UNKNOWN"
+        return result
+    if cfg.get("inbox_send_enabled") is not True:
+        result["error_code"] = "INBOX_SEND_DISABLED"
+        return result
+    profile, error = _publish_profile(cfg)
+    if error or not profile:
+        result["error_code"] = error or "COMPATIBILITY_PROFILE_MISSING"
+        return result
+    result["li_account_id"] = profile["li_account_id"]
+    if profile.get("enable_cdp_adapter") is not True:
+        result["error_code"] = "CDP_ADAPTER_NOT_ENABLED"
+        return result
+    if profile.get("cdp_security_ack") != CDP_SECURITY_ACK:
+        result["error_code"] = "CDP_SECURITY_ACK_REQUIRED"
+        return result
+    try:
+        runtime = (probe or probe_inbox_runtime)(profile)
+    except CdpError as error:
+        result["error_code"] = str(error)[:120]
+        return result
+    except (OSError, TimeoutError):
+        result["error_code"] = "CDP_ENDPOINT_UNREACHABLE"
+        return result
+    result["methods"] = dict(runtime.get("methods") or {})
+    result["runner_status"] = runtime.get("runner_status")
+    if isinstance(runtime.get("cdp_port"), int):
+        profile = dict(profile, cdp_port=runtime["cdp_port"])
+    result["_profile"] = profile
+    if all(result["methods"].get(name) for name in INBOX_REQUIRED_METHODS):
+        result["capable"] = True
+    else:
+        result["error_code"] = "INBOX_CAPABILITY_MISSING"
+    return result
+
+
+class InboxOutcome(Exception):
+    """How one job ended. Raised to leave `apply` from any depth; never an error
+    in the Python sense — `status` is what the gateway is told."""
+
+    def __init__(self, status, error_code=None, error_detail=None,
+                 pending_message_id=None, pending_created_at=None, start_at=None):
+        super().__init__(error_code or status)
+        self.status = status
+        self.error_code = error_code
+        self.error_detail = error_detail
+        self.pending_message_id = pending_message_id
+        self.pending_created_at = pending_created_at
+        self.start_at = start_at
+
+    def payload(self):
+        return {
+            "status": self.status,
+            "error_code": self.error_code or "",
+            "error_detail": (self.error_detail or "")[:2000],
+            "pending_message_id": self.pending_message_id,
+            "pending_created_at": self.pending_created_at,
+            "start_at": self.start_at,
+        }
+
+
+class InboxMessenger:
+    """Apply one dashboard message job to Linked Helper, and prove it.
+
+    The only LH methods called are the six in `INBOX_REQUIRED_METHODS`, with the
+    arguments LH's own Inbox UI passes. `deleteByChatId` is deliberately absent:
+    it leaves the chat's task orphaned. Arguments reach JavaScript through
+    `_js_literal` only — the text is user input and is never concatenated.
+    """
+
+    def __init__(self, profile, con, own_id, runner_status,
+                 schedule_when_busy=False, evaluate=None, now=None):
+        self.profile = profile
+        self.con = con
+        self.own_id = own_id
+        self.runner_idle = runner_status == "Idle"
+        self.schedule_when_busy = bool(schedule_when_busy)
+        self._evaluate_override = evaluate
+        self._now = now or (lambda: dt.datetime.now(dt.timezone.utc))
+        self.li_account_id = int(profile["li_account_id"])
+
+    # ---- LH calls -----------------------------------------------------
+
+    @staticmethod
+    def expression(method, args):
+        head = ("(async () => { const cpm = window.mainWindowService.mainWindow"
+                ".source.people.chatPendingMessages; const a = " + _js_literal(args) + "; "
+                "const r = {chatIds: {in: [Number(a.chatId)]}, liAccount: Number(a.liAccountId)}; ")
+        if method == "schedule":
+            body = ("const pm = await cpm.createPendingMessage(Number(a.chatId), "
+                    "Number(a.receiverPersonId), String(a.text)); "
+                    "const chats = await cpm.scheduleChats(r, new Date(a.startAtIso)); "
+                    "await cpm.updateRealPrevMessageIdOfHeadPendingMessage(Number(a.chatId), Number(a.liAccountId)); "
+                    "return {pendingMessageId: pm && pm.id != null ? Number(pm.id) : null, "
+                    "scheduledChatIds: Array.isArray(chats) ? chats.map(Number) : []};")
+        elif method == "reschedule":
+            body = ("const chats = await cpm.scheduleChats(r, new Date(a.startAtIso)); "
+                    "await cpm.updateRealPrevMessageIdOfHeadPendingMessage(Number(a.chatId), Number(a.liAccountId)); "
+                    "return {scheduledChatIds: Array.isArray(chats) ? chats.map(Number) : []};")
+        elif method == "unschedule":
+            body = ("const chats = await cpm.unscheduleChats(r); "
+                    "return {unscheduledChatIds: Array.isArray(chats) ? chats.map(Number) : []};")
+        elif method == "edit":
+            body = ("const text = String(a.text).trim(); if (!text) throw new Error('EMPTY_TEXT'); "
+                    "await cpm.unscheduleChats(r); "
+                    "await cpm.setText(Number(a.pendingMessageId), text, Number(a.liAccountId)); "
+                    "let chats = []; "
+                    "if (a.startAtIso) { chats = await cpm.scheduleChats(r, new Date(a.startAtIso)); "
+                    "await cpm.updateRealPrevMessageIdOfHeadPendingMessage(Number(a.chatId), Number(a.liAccountId)); } "
+                    "return {scheduledChatIds: Array.isArray(chats) ? chats.map(Number) : []};")
+        elif method == "cancel_message":
+            body = ("await cpm.deleteById(Number(a.pendingMessageId), Number(a.liAccountId)); "
+                    "return {deleted: 1};")
+        elif method == "cancel_chat":
+            # Unschedule first, then delete from the END of the chain backwards,
+            # so the last delete is the one that removes the task.
+            body = ("await cpm.unscheduleChats(r); "
+                    "for (const id of [...a.pendingMessageIds].reverse()) "
+                    "await cpm.deleteById(Number(id), Number(a.liAccountId)); "
+                    "return {deleted: a.pendingMessageIds.length};")
+        else:
+            raise ValueError(f"unknown inbox expression {method}")
+        return head + body + " })()"
+
+    def _evaluate(self, method, args):
+        expression = self.expression(method, dict(args, liAccountId=self.li_account_id))
+        if self._evaluate_override is not None:
+            return self._evaluate_override(method, expression)
+        target = discover_cdp_target(self.profile)
+        client = CdpClient(target["_websocket_url"], timeout=INBOX_CDP_TIMEOUT)
+        try:
+            return client.evaluate(expression)
+        finally:
+            client.close()
+
+    # ---- lh.db reads (read-only) --------------------------------------
+
+    def _chat_state(self, chat_id):
+        pending = [row for row in extract_inbox_pending(self.con) if row["chat_id"] == chat_id]
+        task = None
+        row = self.con.execute(
+            "SELECT t.id AS id, t.status AS status, t.start_at AS start_at"
+            " FROM task_chat tc JOIN tasks t ON t.id = tc.task_id"
+            " WHERE tc.chat_id = ? AND t.type = ? ORDER BY t.id DESC LIMIT 1",
+            (chat_id, INBOX_TASK_TYPE)).fetchone()
+        if row is not None:
+            task = {"id": row["id"], "status": row["status"], "start_at": row["start_at"]}
+        return pending, task
+
+    def _verify_chat(self, chat_id, receiver):
+        people = {row[0] for row in self.con.execute(
+            "SELECT person_id FROM chat_participants WHERE chat_id = ?", (chat_id,)).fetchall()}
+        if receiver not in people or receiver == self.own_id or self.own_id not in people:
+            raise InboxOutcome("failed", "CHAT_MISMATCH",
+                               "the chat no longer has this lead and this account in it")
+
+    def _already_sent(self, chat_id, body, since):
+        """An outgoing message with this text, sent in this chat after `since`."""
+        profile = chat_store_profile(self.con)
+        if profile is None:
+            return False
+        sql = ("SELECT m.message_text AS text, m.send_at AS send_at"
+               " FROM participant_messages pm"
+               f" JOIN chat_participants cp ON cp.id = pm.{_quoted_sqlite_identifier(profile['participant_fk'])}"
+               f" JOIN messages m ON m.id = pm.{_quoted_sqlite_identifier(profile['message_fk'])}"
+               " WHERE cp.chat_id = ? AND cp.person_id = ?")
+        wanted = _inbox_text_key(body)
+        for row in self.con.execute(sql, (chat_id, self.own_id)).fetchall():
+            sent = _inbox_instant(row["send_at"])
+            if sent is not None and sent >= since and _inbox_text_key(row["text"]) == wanted:
+                return True
+        return False
+
+    def _task_imminent(self, task):
+        """True when LH's runner may be about to send, or is sending, this chat."""
+        if self.runner_idle or task is None or task.get("status") != "scheduled":
+            return False
+        start = _inbox_instant(task.get("start_at"))
+        return start is None or (start - self._now()).total_seconds() <= INBOX_BUSY_GUARD_SECONDS
+
+    def _named_pending(self, job, pending):
+        wanted = job.get("pending_message_id")
+        row = next((item for item in pending if item["pending_id"] == wanted), None)
+        created = job.get("pending_created_at")
+        if row is None or (created and not _inbox_same_instant(row["lh_created_at"], created)):
+            raise InboxOutcome("failed", "ALREADY_SENT",
+                               "the message is no longer waiting in Linked Helper")
+        return row
+
+    def _start_matches(self, task, expected):
+        start = _inbox_instant(task.get("start_at")) if task else None
+        return (task is not None and task.get("status") == "scheduled" and start is not None
+                and abs((start - expected).total_seconds()) <= INBOX_READBACK_TOLERANCE_SECONDS)
+
+    def _require_scheduled(self, chat_id, expected, unschedule_on_mismatch):
+        _, task = self._chat_state(chat_id)
+        if self._start_matches(task, expected):
+            return
+        detail = (f"status={task.get('status')!r} start_at={task.get('start_at')!r}"
+                  if task else "no send task for the chat")
+        # A start time LH did not store as asked is a message that may go out at
+        # the wrong moment. Pausing the chat keeps the text and sends nothing.
+        if unschedule_on_mismatch:
+            try:
+                self._evaluate("unschedule", {"chatId": chat_id})
+                detail += "; the chat was paused"
+            except Exception as error:  # noqa: BLE001 — report the original fault
+                detail += f"; pausing failed ({type(error).__name__})"
+        raise InboxOutcome("failed", "READBACK_TASK_MISMATCH", detail)
+
+    # ---- the six actions ----------------------------------------------
+
+    def apply(self, job):
+        """Run one claimed job. Returns the InboxOutcome to report."""
+        try:
+            action = job.get("action")
+            if action not in INBOX_JOB_ACTIONS:
+                raise InboxOutcome("failed", "UNKNOWN_ACTION")
+            chat_id = int(job["chat_id"])
+            self._verify_chat(chat_id, int(job["receiver_person_id"]))
+            getattr(self, f"_{action}")(job, chat_id)
+            raise InboxOutcome("failed", "NO_OUTCOME")
+        except InboxOutcome as outcome:
+            return outcome
+        except CdpError as error:
+            code = str(error)[:120]
+            # LH answered, and the call threw inside it. That is the same answer
+            # every time, so it is a failure to show somebody, not a job to
+            # repeat every two minutes until it expires.
+            if code == "CDP_EVALUATION_FAILED":
+                return InboxOutcome("failed", "LH_CALL_FAILED",
+                                    "Linked Helper rejected the call; check the chat in LH")
+            # LH did not answer at all. Whether a call landed is unknown, so the
+            # job is handed back: every action here is safe to run again (a new
+            # message is adopted by its text instead of being written twice).
+            return InboxOutcome("retry", code)
+        except (OSError, TimeoutError):
+            return InboxOutcome("retry", "CDP_ENDPOINT_UNREACHABLE")
+        except (sqlite3.Error, KeyError, TypeError, ValueError) as error:
+            return InboxOutcome("failed", "AGENT_ERROR", f"{type(error).__name__}: {error}")
+
+    def _schedule(self, job, chat_id):
+        body = str(job.get("body") or "").strip()
+        if not body:
+            raise InboxOutcome("failed", "EMPTY_TEXT")
+        if len(body) > INBOX_MAX_BODY:
+            raise InboxOutcome("failed", "TEXT_TOO_LONG")
+        now = self._now()
+        requested = _inbox_instant(job.get("start_at"))
+        send_now = requested is None or (requested - now).total_seconds() <= 5
+        start = now if send_now else requested
+        created = _inbox_instant(job.get("created_at")) or now
+        # The job's time is the server's clock and a sent message's is
+        # LinkedIn's; a minute covers the difference between them.
+        since = created - dt.timedelta(seconds=60)
+        pending, task = self._chat_state(chat_id)
+        # A previous attempt at THIS job may have got as far as writing the
+        # message. Adopt it rather than write it twice. Matched by text alone:
+        # the row's created_at is the NOTEBOOK's clock, and a notebook running
+        # behind the server would otherwise fail to recognise its own message
+        # and send the lead the same text twice.
+        adopted = next((row for row in pending
+                        if _inbox_text_key(row["body"]) == _inbox_text_key(body)), None)
+        if adopted is None and self._already_sent(chat_id, body, since):
+            raise InboxOutcome("sent")
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        call_error = None
+        if adopted is not None:
+            self._evaluate("reschedule", {"chatId": chat_id, "startAtIso": _inbox_iso(start)})
+            pending_id = adopted["pending_id"]
+        else:
+            # The first pending message of a chat gets start_at = now from LH
+            # before our own time is set. With the runner working, that instant
+            # could be enough for it to send a message meant for later.
+            if not pending and not send_now and not self.runner_idle and not self.schedule_when_busy:
+                raise InboxOutcome("retry", "LH_RUNNER_BUSY")
+            try:
+                value = self._evaluate("schedule", {
+                    "chatId": chat_id, "receiverPersonId": int(job["receiver_person_id"]),
+                    "text": body, "startAtIso": _inbox_iso(start)})
+            except CdpError as error:
+                # The expression is three LH calls. If the first landed and a
+                # later one threw, LH now holds the message with start_at = now.
+                # So the failure is not the end of this job: the read-back
+                # below finds the row and pauses the chat if the time is wrong.
+                call_error = error
+                value = None
+            pending_id = value.get("pendingMessageId") if isinstance(value, dict) else None
+        pending, _ = self._chat_state(chat_id)
+        row = next((item for item in pending if item["pending_id"] == pending_id), None)
+        if row is None:
+            row = next((item for item in pending
+                        if _inbox_text_key(item["body"]) == _inbox_text_key(body)), None)
+        if row is None:
+            if self._already_sent(chat_id, body, since):
+                raise InboxOutcome("sent")
+            if call_error is not None:
+                raise call_error
+            raise InboxOutcome("failed", "READBACK_PENDING_MISSING",
+                               "Linked Helper holds no pending message with this text")
+        if _inbox_text_key(row["body"]) != _inbox_text_key(body):
+            raise InboxOutcome("failed", "READBACK_TEXT_MISMATCH")
+        self._require_scheduled(chat_id, start, unschedule_on_mismatch=not send_now)
+        raise InboxOutcome("applied", pending_message_id=row["pending_id"],
+                           pending_created_at=row["lh_created_at"], start_at=_inbox_iso(start))
+
+    def _reschedule(self, job, chat_id):
+        pending, task = self._chat_state(chat_id)
+        if not pending:
+            raise InboxOutcome("failed", "ALREADY_SENT", "nothing is waiting in this chat")
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        now = self._now()
+        requested = _inbox_instant(job.get("start_at"))
+        start = requested if requested is not None and requested > now else now
+        self._evaluate("reschedule", {"chatId": chat_id, "startAtIso": _inbox_iso(start)})
+        self._require_scheduled(chat_id, start, unschedule_on_mismatch=start > now)
+        raise InboxOutcome("applied", start_at=_inbox_iso(start))
+
+    def _unschedule(self, job, chat_id):
+        pending, task = self._chat_state(chat_id)
+        if not pending:
+            raise InboxOutcome("failed", "ALREADY_SENT", "nothing is waiting in this chat")
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        self._evaluate("unschedule", {"chatId": chat_id})
+        after, task = self._chat_state(chat_id)
+        if task is None or task.get("status") != "unscheduled" or len(after) != len(pending):
+            raise InboxOutcome("failed", "READBACK_TASK_MISMATCH",
+                               f"status={task.get('status')!r}" if task else "no send task for the chat")
+        raise InboxOutcome("applied")
+
+    def _edit(self, job, chat_id):
+        body = str(job.get("body") or "").strip()
+        if not body:
+            raise InboxOutcome("failed", "EMPTY_TEXT")
+        pending, task = self._chat_state(chat_id)
+        row = self._named_pending(job, pending)
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        now = self._now()
+        requested = _inbox_instant(job.get("start_at"))
+        start = None if requested is None else (requested if requested > now else now)
+        self._evaluate("edit", {
+            "chatId": chat_id, "pendingMessageId": row["pending_id"], "text": body,
+            "startAtIso": _inbox_iso(start) if start else None})
+        after, task = self._chat_state(chat_id)
+        edited = next((item for item in after if item["pending_id"] == row["pending_id"]), None)
+        if edited is None or _inbox_text_key(edited["body"]) != _inbox_text_key(body):
+            raise InboxOutcome("failed", "READBACK_TEXT_MISMATCH")
+        if start is None:
+            if task is None or task.get("status") != "unscheduled":
+                raise InboxOutcome("failed", "READBACK_TASK_MISMATCH",
+                                   f"status={task.get('status')!r}" if task else "no send task for the chat")
+            raise InboxOutcome("applied", pending_message_id=row["pending_id"],
+                               pending_created_at=row["lh_created_at"])
+        self._require_scheduled(chat_id, start, unschedule_on_mismatch=start > now)
+        raise InboxOutcome("applied", pending_message_id=row["pending_id"],
+                           pending_created_at=row["lh_created_at"], start_at=_inbox_iso(start))
+
+    def _cancel_message(self, job, chat_id):
+        pending, task = self._chat_state(chat_id)
+        row = self._named_pending(job, pending)
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        self._evaluate("cancel_message", {"chatId": chat_id, "pendingMessageId": row["pending_id"]})
+        after, task = self._chat_state(chat_id)
+        if any(item["pending_id"] == row["pending_id"]
+               and _inbox_same_instant(item["lh_created_at"], row["lh_created_at"]) for item in after):
+            raise InboxOutcome("failed", "READBACK_PENDING_REMAINS")
+        raise InboxOutcome("applied", error_detail=(
+            "Linked Helper kept a send task with no message" if not after and task else None))
+
+    def _cancel_chat(self, job, chat_id):
+        # The chain is read here, right before the call, never taken from the
+        # dashboard: it may have changed in LH since the job was written.
+        pending, task = self._chat_state(chat_id)
+        if not pending:
+            raise InboxOutcome("failed", "ALREADY_SENT", "nothing is waiting in this chat")
+        if self._task_imminent(task):
+            raise InboxOutcome("retry", "LH_TASK_BUSY")
+        self._evaluate("cancel_chat", {
+            "chatId": chat_id, "pendingMessageIds": [row["pending_id"] for row in pending]})
+        after, task = self._chat_state(chat_id)
+        if after:
+            raise InboxOutcome("failed", "READBACK_PENDING_REMAINS")
+        raise InboxOutcome("applied", error_detail=(
+            "Linked Helper kept a send task with no message" if task else None))
+
+
+def inbox_request(cfg, operation, payload, timeout=30):
+    """POST one inbox operation. Returns (status_code, json-or-{}); never the
+    token, never the response text of a failure."""
+    url = machine_api_url(cfg, operation)
+    token = (cfg.get("ingest_token") or "").strip()
+    if not url or not token:
+        raise RuntimeError("INBOX_TRANSPORT_UNCONFIGURED")
+    response = requests.post(url, headers=dict(machine_api_headers(cfg), **{
+        "Content-Type": "application/json"}), data=json.dumps(payload), timeout=timeout)
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = {}
+    return response.status_code, answer if isinstance(answer, dict) else {}
+
+
+def _inbox_capability_wire(capability):
+    return {key: capability.get(key) for key in (
+        "capable", "error_code", "methods", "runner_status", "li_account_id", "owner_person_id")}
+
+
+def build_inbox_posts(cfg, con, own_id, capability, state, full_chats=False, now=None):
+    """The snapshot as one or more request bodies, plus the state to save once
+    every one of them is accepted.
+
+    The LAST body carries the pending snapshot, the watched chats' messages and
+    the capability; earlier ones only carry chat rows (a notebook with more
+    chats than fit one request). `pending` is None — "could not read", which
+    leaves the gateway's mirror alone — whenever the schema or the own person is
+    not readable; it is never an empty list by accident."""
+    now = now or time.time()
+    instance_id = cfg["instance_id"]
+    readable = inbox_schema_ready(con) and own_id is not None
+    chats = extract_inbox_chats(con, own_id)[:INBOX_STATE_MAX_CHATS * 4] if readable else []
+    pending = extract_inbox_pending(con)[:INBOX_STATE_MAX_PENDING] if readable else None
+
+    watch = {str(key): value for key, value in (state.get("watch") or {}).items()
+             if isinstance(value, (int, float)) and value > now}
+    for row in pending or []:
+        watch[str(row["chat_id"])] = now + INBOX_WATCH_SECONDS
+    watched_ids = {int(key) for key in watch if str(key).isdigit()}
+
+    digest = hashlib.sha256(json.dumps(chats, sort_keys=True).encode("utf-8")).hexdigest()
+    send_all = full_chats or digest != state.get("chats_digest")
+    chat_rows = chats if send_all else [row for row in chats if row["chat_id"] in watched_ids]
+
+    messages = []
+    watched_profiles = {row["profile_url"] for row in chats if row["chat_id"] in watched_ids}
+    if watched_profiles:
+        extracted, info = extract_conversations(con, cfg, instance_id)
+        if info.get("source") == "chat-store":
+            relevant = [m for m in dedupe_messages(extracted) if m["profile_url"] in watched_profiles]
+            relevant.sort(key=lambda m: m["sent_at"], reverse=True)
+            messages = _ingest_messages(relevant[:INBOX_STATE_MAX_MESSAGES])
+            while messages and len(json.dumps(messages).encode("utf-8")) > INBOX_MESSAGES_BYTES:
+                messages = messages[:len(messages) // 2]
+
+    wire_pending = None if pending is None else [
+        {key: row[key] for key in ("pending_id", "chat_id", "body", "prev_pending_id",
+                                    "lh_created_at", "lh_updated_at", "task_id",
+                                    "task_status", "task_start_at", "last_error")}
+        for row in pending]
+    base = {"agent_version": AGENT_VERSION, "capability": _inbox_capability_wire(capability)}
+    chunks = [chat_rows[i:i + INBOX_CHATS_PER_POST]
+              for i in range(0, len(chat_rows), INBOX_CHATS_PER_POST)] or [[]]
+    posts = [dict(base, chats=chunk, full_chats=False) for chunk in chunks[:-1]]
+    posts.append(dict(base, chats=chunks[-1], full_chats=send_all,
+                      pending=wire_pending, messages=messages))
+    # What the snapshot SAYS, independent of how it was cut into requests: a
+    # full post and the partial one after it describe the same inbox.
+    content = hashlib.sha256(json.dumps(
+        [capability.get("capable"), capability.get("error_code"), digest, wire_pending, messages],
+        sort_keys=True).encode("utf-8")).hexdigest()
+    new_state = {"watch": watch, "chats_digest": digest if send_all else state.get("chats_digest"),
+                 "content_digest": content}
+    return posts, new_state
+
+
+def push_inbox_state(cfg, con, own_id, capability, state, full_chats=False, force=False):
+    """Deliver the snapshot. Returns (ok, state_to_save, note).
+
+    An unchanged snapshot is not sent again for `INBOX_REPORT_SECONDS`: this
+    runs every two minutes on every notebook, and the gateway needs a fresh
+    report (its claim rule wants one inside ten minutes), not an identical one.
+    The runner status is left out of the comparison on purpose — it flips all
+    day and changes nothing the dashboard decides from."""
+    posts, new_state = build_inbox_posts(cfg, con, own_id, capability, state, full_chats)
+    digest = new_state.pop("content_digest")
+    last_at = state.get("posted_at")
+    fresh = isinstance(last_at, (int, float)) and time.time() - last_at < INBOX_REPORT_SECONDS
+    if not force and not full_chats and fresh and digest == state.get("posted_digest"):
+        return True, dict(new_state, posted_at=last_at, posted_digest=digest), "unchanged"
+    answer = {}
+    for body in posts:
+        status, answer = inbox_request(cfg, INBOX_STATE_OP, body)
+        if status != 200:
+            return False, state, f"HTTP {status}"
+    pending = answer.get("pending") if isinstance(answer.get("pending"), dict) else {}
+    note = (f"{sum(len(body['chats']) for body in posts)} chat rows, "
+            f"{pending.get('live', 0)} pending, {answer.get('messages', 0)} messages"
+            + (f", {answer.get('sent')} marked sent" if answer.get("sent") else "")
+            + (f", {answer.get('held')} paused on a reply" if answer.get("held") else ""))
+    return True, dict(new_state, posted_at=time.time(), posted_digest=digest), note
+
+
+def open_lh_db_readonly(cfg):
+    path = os.path.expanduser(cfg.get("lh2_db_path") or "") or discover_db_path()
+    if not os.path.isfile(path):
+        raise RuntimeError(f"lh2_db_path not found: {path!r}")
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def run_inbox_cycle(cfg, apply_jobs, full_chats=False, label="inbox"):
+    """Report what LH holds; then, when allowed, apply queued message jobs.
+
+    Never raises: this runs inside the sync and inside the two-minute publish
+    task, and an inbox fault must not fail either. Returns True when the
+    snapshot was delivered."""
+    con = None
+    try:
+        if not machine_configured(cfg):
+            return False
+        if cfg.get("inbox_sync") is False:
+            print(f"{label}: inbox_sync is off — nothing reported")
+            return False
+        con = open_lh_db_readonly(cfg)
+        own_id = own_person_id(con) if chat_store_profile(con) is not None else None
+        capability = inbox_capability(cfg, con, own_id)
+        path = inbox_state_path()
+        state = load_tracker_state(path)
+        ok, state, note = push_inbox_state(cfg, con, own_id, capability, state, full_chats)
+        if not ok:
+            print(f"{label}: snapshot not delivered ({note})")
+            return False
+        save_tracker_state(path, state)
+        print(f"{label}: {note}; sending "
+              + ("ready" if capability["capable"] else f"off ({capability['error_code']})"))
+        if not apply_jobs or not capability["capable"]:
+            return True
+        messenger = InboxMessenger(capability["_profile"], con, own_id,
+                                   capability["runner_status"],
+                                   schedule_when_busy=cfg.get("inbox_schedule_when_busy") is True)
+        handled = 0
+        for _ in range(INBOX_JOBS_PER_RUN):
+            status, answer = inbox_request(cfg, INBOX_CLAIM_OP, {})
+            job = answer.get("job") if status == 200 else None
+            if not isinstance(job, dict):
+                break
+            if str(job.get("instance_id") or "") != str(cfg.get("instance_id") or ""):
+                outcome = InboxOutcome("failed", "JOB_INSTANCE_MISMATCH")
+            else:
+                outcome = messenger.apply(job)
+            report = dict(outcome.payload(), job_id=job.get("id"),
+                          claim_generation=job.get("claim_generation"))
+            status, _ = inbox_request(cfg, INBOX_JOB_STATE_OP, report)
+            print(f"{label}: job {str(job.get('id'))[:8]} {job.get('action')} -> {outcome.status}"
+                  + (f" ({outcome.error_code})" if outcome.error_code else "")
+                  + ("" if status == 200 else f" [report HTTP {status}]"))
+            handled += 1
+            state.setdefault("watch", {})[str(job.get("chat_id"))] = time.time() + INBOX_WATCH_SECONDS
+        if handled:
+            # What the dashboard shows is LH's own pending list, so it is sent
+            # again now rather than two minutes from now.
+            ok, state, note = push_inbox_state(cfg, con, own_id, capability, state, force=True)
+            if ok:
+                save_tracker_state(path, state)
+        return True
+    except Exception as error:  # noqa: BLE001 — see the docstring
+        print(f"{label}: skipped ({type(error).__name__}: {str(error)[:200]})")
+        return False
+    finally:
+        if con is not None:
+            con.close()
+
+
+def cmd_message_once(args):
+    """Report the inbox and apply queued message jobs, once.
+
+    The two-minute publish task runs the same cycle after its own work; this
+    command exists to run it by hand (the end-to-end test on a test chat) and
+    for a notebook scheduled without the publisher."""
+    cfg = load_config()
+    cfg = apply_remote_config(cfg)
+    set_local_tz(cfg)
+    if not machine_configured(cfg):
+        sys.exit("message-once requires ingest_url and a machine credential")
+    if self_update(cfg):
+        reexec()
+    run_inbox_cycle(cfg, apply_jobs=True, full_chats=bool(getattr(args, "full", False)),
+                    label="message-once")
+
+
+def inbox_flags_for_publish_task(cfg):
+    """The remote inbox flags, for the two-minute task, without a config read
+    every two minutes.
+
+    `publish-once` runs on the local config.yaml alone, but whether a notebook
+    may send messages is switched from the Health page. The three flags are
+    cached beside the inbox state and re-read every ten minutes; a failed read
+    keeps the cached values, and no cache at all means the local config."""
+    if cfg.get("ignore_remote_config"):
+        return cfg
+    path = inbox_state_path()
+    state = load_tracker_state(path)
+    cached = state.get("remote_flags") if isinstance(state.get("remote_flags"), dict) else None
+    read_at = state.get("remote_flags_at")
+    stale = not isinstance(read_at, (int, float)) or time.time() - read_at >= INBOX_REMOTE_FLAGS_SECONDS
+    if stale:
+        remote = fetch_remote_config(cfg)
+        if remote:
+            cached = {key: remote[key] for key in INBOX_REMOTE_FLAGS if key in remote}
+            state = dict(load_tracker_state(path), remote_flags=cached, remote_flags_at=time.time())
+            try:
+                save_tracker_state(path, state)
+            except OSError:
+                pass
+    merged = dict(cfg)
+    for key in INBOX_REMOTE_FLAGS:
+        if cached and key in cached:
+            merged[key] = cached[key]
+    return merged
+
+
+def print_inbox_dry_run(cfg):
+    """What the inbox snapshot would carry. Reads lh.db only: no CDP, no network."""
+    print("\ndashboard inbox")
+    if cfg.get("inbox_sync") is False:
+        print("  inbox_sync is false — nothing would be reported")
+        return
+    con = None
+    try:
+        con = open_lh_db_readonly(cfg)
+        if not inbox_schema_ready(con):
+            print("  this LH build has no readable pending-message tables — nothing would be reported")
+            return
+        own_id = own_person_id(con) if chat_store_profile(con) is not None else None
+        if own_id is None:
+            print("  own person not identifiable — nothing would be reported")
+            return
+        chats = extract_inbox_chats(con, own_id)
+        pending = extract_inbox_pending(con)
+        print(f"  {len(chats)} chats, {len(pending)} pending message(s) in "
+              f"{len({row['chat_id'] for row in pending})} chat(s)")
+        print("  sending: " + ("enabled (inbox_send_enabled) — applied by the two-minute task"
+                               if cfg.get("inbox_send_enabled") is True
+                               else "off (inbox_send_enabled is not true)"))
+    except Exception as error:  # noqa: BLE001 — a preview must never fail the dry run
+        print(f"  skipped ({type(error).__name__}: {str(error)[:200]})")
+    finally:
+        if con is not None:
+            con.close()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -6199,6 +7148,13 @@ def main():
 
     po = sub.add_parser("publish-once", help="claim one approved publish job and run the fail-closed publisher")
     po.set_defaults(func=cmd_publish_once)
+
+    pm = sub.add_parser(
+        "message-once",
+        help="report the dashboard inbox and apply queued message jobs through Linked Helper")
+    pm.add_argument("--full", action="store_true",
+                    help="send the full chat list even when it has not changed")
+    pm.set_defaults(func=cmd_message_once)
 
     pv = sub.add_parser("publish-verify",
                         help="read-only structural report for local LH2 campaigns")

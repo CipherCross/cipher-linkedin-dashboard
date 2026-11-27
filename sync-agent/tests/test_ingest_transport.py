@@ -53,6 +53,27 @@ sys.path.insert(0, AGENT_DIR)
 import agent  # noqa: E402
 
 
+# The dashboard inbox reports through `cmd_sync` and the two-minute task too. It
+# has its own suite (`test_inbox.py`); here it is switched off for the whole
+# module, so a test that counts requests or reads their bodies sees only the
+# transport it is about, and no test reaches the network through the inbox.
+_INBOX_PATCHES = []
+
+
+def setUpModule():
+    for name, replacement in (("run_inbox_cycle", lambda *a, **k: False),
+                              ("inbox_flags_for_publish_task", lambda cfg: cfg),
+                              ("print_inbox_dry_run", lambda cfg: None)):
+        patcher = mock.patch.object(agent, name, replacement)
+        patcher.start()
+        _INBOX_PATCHES.append(patcher)
+
+
+def tearDownModule():
+    while _INBOX_PATCHES:
+        _INBOX_PATCHES.pop().stop()
+
+
 # --------------------------------------------------------------- helpers
 
 def read_ts(path):
