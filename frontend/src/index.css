@@ -55,6 +55,7 @@
 @import './components/conversation/message-bubble.css' layer(app);
 @import './components/conversation/conversation-workspace.css' layer(app);
 @import './pages/replies-inbox.css' layer(app);
+@import './pages/inbox.css' layer(app);
 @import './pages/sentiment-analysis.css' layer(app);
 @import './components/overview/overview.css' layer(app);
 @import './pages/campaign-detail.css' layer(app);

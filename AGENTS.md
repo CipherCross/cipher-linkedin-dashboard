@@ -69,9 +69,11 @@ python3 agent.py inspect                 # discover LH2 SQLite DBs + table/colum
 python3 agent.py sync --dry-run          # extract + print per-campaign counts, push nothing
 python3 agent.py sync                     # real sync (self-updates through signed machine API)
 python3 agent.py ingest-csv FILE --campaign "Name" --kind successes|replies|queue
+python3 agent.py message-once            # report the inbox + apply queued message jobs through LH2
 sync-agent/deploy.sh                       # publish signed agent release; notebooks self-update ≤30 min
                                            # (first repoint installer/release.json — see docs/platform-ops/agent-release-channel.md)
 sync-agent/.venv/bin/python3 sync-agent/tests/test_ingest_transport.py   # transport tests, no pytest
+sync-agent/.venv/bin/python3 sync-agent/tests/test_inbox.py              # dashboard inbox: extraction, guards, job executor
 ```
 Always `sync --dry-run` and compare to LH2's own numbers before a first real sync.
 The transport tests need the agent's own virtualenv (`agent.py` imports `requests`
@@ -159,6 +161,43 @@ Single-file, mapping-driven (LH2 has no API; its SQLite schema varies by version
   carries the full campaign list and its own key); `verify_ingest_parity` refuses to
   deliver chunks that are not a faithful projection of the extraction. There is no
   photo mirroring and no `annotate` on this path (tracked in `specs/open-follow-ups.md`).
+
+### Dashboard inbox and scheduled messages (ledger step 032)
+`#/inbox` shows one account's conversations and lets any active member write to a lead and
+pick when it goes out. **Linked Helper sends it**, through its own "pending message" feature;
+nothing is sent from the browser or the server. Open work (the end-to-end test on a real LH)
+is in `specs/2026-11-27-inbox-scheduled-messages.md`.
+- **Three things, never blurred**: the thread is `public.messages` (the chat-store sync);
+  `lh_pending_messages` mirrors what LH holds written-but-unsent, with the chat's send task;
+  `lh_message_jobs` is what somebody asked for from the dashboard. A message shows as waiting
+  only once the notebook has read it back from LH. `lh_chats` maps a thread to LH's chat id and
+  the lead's LH person id; `lh_inbox_state` says whether a notebook can send, and why not.
+- **A pending message is `(pending_id, lh_created_at)`**, never the id alone: LH reuses the id
+  once a row is sent, so every job naming one carries its creation time and the agent refuses
+  a mismatch (`ALREADY_SENT`).
+- **Human API**: reads `inbox.accounts|chats|thread` on `/api/activity-daily`; writes
+  `inbox_queue_job` / `inbox_withdraw_job` on `/api/pipeline` (`_lib/inboxWrites.ts`). One open
+  job per chat (unique index → 409). Jobs: schedule, reschedule, unschedule, edit,
+  cancel_message, cancel_chat. A job not applied in 12 h fails instead of sending late.
+- **Machine API** (`_lib/agent/inboxOps.ts`, on `/api/import`): `agent.inboxState` (capability,
+  chats, the FULL pending set — `null` means "could not read", `[]` means "none" — plus recent
+  messages of chats in flight), `agent.messageClaim` (leased; needs a capable report inside
+  10 minutes), `agent.messageState`. The snapshot transaction also marks a job `sent` (pending
+  gone **and** the same text arrived outbound) and queues an `auto_hold` unschedule when the
+  lead replied before a scheduled send — the one row a notebook may INSERT into the queue.
+- **Agent** (`InboxMessenger` in `agent.py`): lh.db is read-only, always; writes go through
+  LH's renderer API over CDP with the six methods LH's own Inbox UI calls (never
+  `deleteByChatId`, it orphans the task), arguments via `_js_literal` only, and every write is
+  read back from lh.db before it is reported. A start time LH stored differently pauses the
+  chat. Guards: nothing touches a task within 60 s of its start unless the runner is `Idle`;
+  a chat's first scheduled message waits for an idle runner (`inbox_schedule_when_busy` lifts
+  it); a retried job adopts the message it already wrote. The cycle runs in the two-minute
+  publish task (`publish-once`) and by hand as `message-once`; the full chat list also goes
+  with every sync. Sending needs remote `inbox_send_enabled: true` **and** the local
+  `lh2_publish` CDP gates. `tests/test_inbox.py` fakes LH against a real SQLite file and pins
+  the caps and names against the gateway.
+- LH internals can change on update: the capability probe measures the six methods every
+  cycle, and a build missing one takes no jobs. Regular LinkedIn inbox only.
 
 ### AI layer (`frontend/api/`)
 Vercel functions using Vercel AI SDK + `@ai-sdk/anthropic`. Shared core `frontend/api/_lib/`:

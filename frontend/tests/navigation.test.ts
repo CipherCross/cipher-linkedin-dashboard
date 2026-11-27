@@ -34,6 +34,7 @@ describe('sidebar information architecture', () => {
       'Overview',
       'Sequences',
       'Follow-ups',
+      'Inbox',
       'Replies',
       'Pipeline',
       'Leads',

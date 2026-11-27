@@ -33,6 +33,7 @@ const SequenceBuilder = lazy(() => import('./pages/SequenceBuilder').then((m) =>
 const Health = lazy(() => import('./pages/Health').then((m) => ({ default: m.Health })))
 const Chat = lazy(() => import('./pages/Chat').then((m) => ({ default: m.Chat })))
 const Review = lazy(() => import('./pages/Review').then((m) => ({ default: m.Review })))
+const Inbox = lazy(() => import('./pages/Inbox').then((m) => ({ default: m.Inbox })))
 const Replies = lazy(() => import('./pages/Replies').then((m) => ({ default: m.Replies })))
 const SentimentAnalysis = lazy(() => import('./pages/SentimentAnalysis').then((m) => ({ default: m.SentimentAnalysis })))
 const CsvImport = lazy(() => import('./pages/CsvImport').then((m) => ({ default: m.CsvImport })))
@@ -93,6 +94,7 @@ export default function App() {
                     <Route path={APP_ROUTE_SEGMENTS.company} element={<CompanyDetail />} />
                     <Route path={APP_ROUTE_SEGMENTS.pipeline} element={<Pipeline />} />
                     <Route path={APP_ROUTE_SEGMENTS.followUps} element={<FollowUps />} />
+                    <Route path={APP_ROUTE_SEGMENTS.inbox} element={<Inbox />} />
                     <Route path={APP_ROUTE_SEGMENTS.replies} element={<Replies />} />
                     <Route path={APP_ROUTE_SEGMENTS.sentimentAnalysis} element={<SentimentAnalysis />} />
                     <Route path={APP_ROUTE_SEGMENTS.review} element={<Review />} />

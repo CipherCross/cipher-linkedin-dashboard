@@ -433,6 +433,73 @@ function replyThreadRows(scenario) {
   }))
 }
 
+/* The dashboard inbox (ledger step 030). The conversations are the reply
+ * queue's; on top of them: one chat with a message scheduled in Linked Helper,
+ * one whose send time has passed, one with a change still on its way to the
+ * notebook. Times are relative to now so "scheduled" stays in the future.
+ * Writes stay refused like every other fixture mutation. */
+const inboxAt = (minutes) => new Date(Date.now() + minutes * 60_000).toISOString()
+const INBOX_STATE = () => ({ capable: true, error_code: null, runner_status: 'Idle', reported_at: inboxAt(-2) })
+
+function inboxPendingFor(index) {
+  if (index === 0) return [{ pending_id: 1, body: 'Thanks, Alex. Would Tuesday 10:00 work for a short call?', prev_pending_id: null, lh_created_at: inboxAt(-30), lh_updated_at: null, task_status: 'scheduled', task_start_at: inboxAt(60 * 20), last_error: null }]
+  if (index === 2) return [
+    { pending_id: 2, body: 'Following up on my note from last week.', prev_pending_id: null, lh_created_at: inboxAt(-300), lh_updated_at: null, task_status: 'scheduled', task_start_at: inboxAt(-90), last_error: null },
+    { pending_id: 3, body: 'Happy to send the two-page overview if that is easier.', prev_pending_id: 2, lh_created_at: inboxAt(-299), lh_updated_at: null, task_status: 'scheduled', task_start_at: inboxAt(-90), last_error: null },
+  ]
+  return []
+}
+
+function inboxJobsFor(index) {
+  if (index !== 4) return []
+  return [{ id: '00000000-0000-4000-8000-00000000j004', action: 'schedule', origin: 'member', status: 'queued', body: 'Sounds good, sending details now.', start_at: null, pending_message_id: null, pending_created_at: null, hold_on_reply: true, error_code: null, error_detail: null, created_by_name: 'Fixture Admin', created_at: inboxAt(-1), applied_at: null, finished_at: null, left_queue: false }]
+}
+
+function inboxChats(scenario, search) {
+  const view = search.get('view') ?? 'all'
+  const term = (search.get('q') ?? '').trim().toLowerCase()
+  return replyQueue(scenario).map((row, index) => {
+    const pending = inboxPendingFor(index)
+    const jobs = inboxJobsFor(index)
+    return {
+      instance_id: row.instance_id, chat_id: 1500 + index, profile_url: row.profile_url, li_thread_id: `2-fixture-${index}`,
+      lh_last_checked_at: inboxAt(-45), name: row.name, headline: row.headline, company: row.company,
+      lead_id: row.lead_id, photo_path: row.photo_path, latest_body: row.latest_snippet, latest_direction: row.latest_direction,
+      sort_at: row.latest_sent_at, pending_count: pending.length, task_status: pending[0]?.task_status ?? null,
+      task_start_at: pending[0]?.task_start_at ?? null, last_error: null,
+      job_status: jobs[0]?.status ?? null, job_action: jobs[0]?.action ?? null,
+    }
+  }).filter((chat) => (!term || `${chat.name ?? ''} ${chat.company ?? ''} ${chat.profile_url}`.toLowerCase().includes(term))
+    && (view === 'all'
+      || (view === 'needs_reply' && chat.latest_direction === 'in' && !chat.pending_count && !chat.job_status)
+      || (view === 'scheduled' && (chat.pending_count > 0 || chat.job_status))))
+}
+
+function inboxThread(scenario, profileUrl) {
+  const rows = replyQueue(scenario)
+  const index = rows.findIndex((row) => row.profile_url === profileUrl)
+  if (index < 0) return null
+  const row = rows[index]
+  const messages = (replyThread(scenario, profileUrl) ?? []).map((message) => ({
+    id: message.id, direction: message.direction, body: message.body, sent_at: message.sent_at, message_type: 'DEFAULT', source: 'sync',
+  }))
+  return {
+    instance_id: row.instance_id, profile_url: row.profile_url, name: row.name, headline: row.headline, company: row.company,
+    lead_id: row.lead_id, photo_path: row.photo_path,
+    chat: { chat_id: 1500 + index, li_thread_id: `2-fixture-${index}`, lead_person_id: 9000 + index, last_message_at: row.latest_sent_at, lh_last_checked_at: inboxAt(-45) },
+    state: INBOX_STATE(), messages, pending: inboxPendingFor(index), jobs: inboxJobsFor(index),
+  }
+}
+
+function inboxAccounts(scenario) {
+  const chats = isEmpty(scenario) ? [] : inboxChats(scenario, new URLSearchParams())
+  return [{
+    instance_id: instance.id, label: instance.label, account_name: instance.account_name, account_avatar: null,
+    last_sync_at: inboxAt(-20), ...INBOX_STATE(), chats_synced_at: inboxAt(-20),
+    chat_count: chats.length, pending_chats: chats.filter((chat) => chat.pending_count > 0).length,
+  }]
+}
+
 function savedSearchRows(scenario) {
   if (isEmpty(scenario)) return []
   const row = (id, name, platform, extra = {}) => ({
@@ -889,6 +956,12 @@ export async function activityFixture(request) {
     const profileUrl = url.searchParams.get('profile_url')
     return json(page(followUpStateRows(scenario).filter((row) =>
       !instanceId || (row.instance_id === instanceId && row.profile_url === profileUrl))))
+  }
+  if (op === 'inbox.accounts') return json(page(inboxAccounts(scenario)))
+  if (op === 'inbox.chats') return json(page(inboxChats(scenario, url.searchParams)))
+  if (op === 'inbox.thread') {
+    const thread = inboxThread(scenario, url.searchParams.get('profile_url'))
+    return json(page(thread ? [thread] : []))
   }
   if (op === 'replies.capabilities') return json(replyCapabilities(role))
   if (op === 'replies.inbox') return json(replyInboxPage(scenario, url.searchParams))
