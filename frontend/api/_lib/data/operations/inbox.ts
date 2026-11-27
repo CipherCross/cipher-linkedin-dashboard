@@ -39,6 +39,7 @@ export const INBOX_COMMANDS = {
 
 export const MACHINE_INBOX_COMMANDS = {
   reportState: 'inbox.reportState',
+  recordSnapshotError: 'inbox.recordSnapshotError',
   upsertChats: 'inbox.upsertChats',
   applyPendingSnapshot: 'inbox.applyPendingSnapshot',
   resolveSent: 'inbox.resolveSent',
@@ -457,6 +458,32 @@ export const reportInboxStateOperation: NeonCommandOperation<number, ReportInbox
       params?.capabilityJson ?? '{}', params?.runnerStatus ?? '', params?.liAccountId ?? '',
       params?.ownerPersonId ?? '', params?.agentVersion ?? '', params?.fullChats === true,
     ],
+  }),
+  mapResult: (_rows, rowCount) => rowCount,
+}
+
+export interface SnapshotErrorParams {
+  readonly instanceId: string
+  readonly errorCode: string
+  readonly [key: string]: string
+}
+
+/**
+ * A snapshot that was refused leaves a trace.
+ *
+ * The snapshot's own transaction rolled back, so without this a notebook whose
+ * report is rejected looks exactly like one that never reported — and the only
+ * record of why is a function log. Written in its own transaction, after the
+ * failure: the code (a field path or a store error label, never row data) goes
+ * where the dashboard already shows "why this account cannot send", and the
+ * next accepted snapshot overwrites it.
+ */
+export const recordInboxSnapshotErrorOperation: NeonCommandOperation<number, SnapshotErrorParams> = {
+  build: ({ params }) => ({
+    text: `INSERT INTO public.lh_inbox_state (instance_id, capable, error_code, reported_at)
+           VALUES ($1, false, $2, now())
+           ON CONFLICT (instance_id) DO UPDATE SET capable = false, error_code = EXCLUDED.error_code`,
+    values: [params?.instanceId ?? '', (params?.errorCode ?? '').slice(0, 120)],
   }),
   mapResult: (_rows, rowCount) => rowCount,
 }

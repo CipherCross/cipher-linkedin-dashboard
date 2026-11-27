@@ -303,8 +303,20 @@ export function createAgentInboxHandler(
 
       return json({ error: 'unknown inbox operation' }, 400)
     } catch (error) {
-      if (error instanceof IngestRequestError) return json({ error: error.message }, 400)
-      console.error(`machine ${operation} failed`, errorLabel(error))
+      const refused = error instanceof IngestRequestError
+      if (!refused) console.error(`machine ${operation} failed`, errorLabel(error))
+      if (operation === AGENT_INBOX_STATE_OP) {
+        // The snapshot rolled back whole. Leave the reason where it can be
+        // read: a validation message names a field, never a value, and a store
+        // failure is its code and SQLSTATE.
+        const code = `SNAPSHOT_${refused ? `REJECTED: ${error.message}` : `FAILED: ${errorLabel(error)}`}`
+        await principal.store.transaction(principal.actor, (transaction) =>
+          transaction.execute<number>({
+            operation: MACHINE_INBOX_COMMANDS.recordSnapshotError,
+            params: { instanceId: principal.instanceId, errorCode: code },
+          })).catch(() => undefined)
+      }
+      if (refused) return json({ error: error.message }, 400)
       return json({ error: 'the inbox operation failed' }, 502)
     }
   }

@@ -110,7 +110,7 @@ describe('a notebook snapshot', () => {
 })
 
 describe('the vocabulary', () => {
-  it('gives members three reads and two writes, and the notebook its own eight', () => {
+  it('gives members three reads and two writes, and the notebook its own nine', () => {
     expect(Object.values(INBOX_READ_OPS).sort()).toEqual(Object.values(INBOX_OPERATIONS).sort())
     for (const name of Object.values(INBOX_OPERATIONS)) {
       expect(READ_OPERATION_NAMES).toContain(name)

@@ -200,9 +200,16 @@ describe.skipIf(!hasMachineCredential)('the dashboard inbox against PostgreSQL (
   it('refuses a malformed snapshot and keeps the mirror when pending is absent', async () => {
     expect((await state({ chats: [{ ...CHAT, chat_id: 'x' }] })).status).toBe(400)
     expect((await state({ pending: [{ pending_id: 1, chat_id: CHAT_ID, body: 'x' }] })).status).toBe(400)
+    // A refused snapshot rolled back whole, and says why where it can be read.
+    const refused = await appStore.query<InboxAccountRow>(member, { operation: INBOX_OPERATIONS.accounts, page: { limit: 100 } })
+    expect(refused.items.find((row) => row.instance_id === INSTANCE)).toMatchObject({
+      capable: false, error_code: 'SNAPSHOT_REJECTED: pending[0].lh_created_at is required', chat_count: 1,
+    })
     const untouched = await state({})
     expect(untouched.status).toBe(200)
     expect(untouched.body.pending).toBeNull()
+    const cleared = await appStore.query<InboxAccountRow>(member, { operation: INBOX_OPERATIONS.accounts, page: { limit: 100 } })
+    expect(cleared.items.find((row) => row.instance_id === INSTANCE)).toMatchObject({ capable: true, error_code: null })
   })
 
   let scheduleJobId = ''

@@ -72,6 +72,7 @@ import {
   applyPendingSnapshotOperation,
   autoHoldInboxJobsOperation,
   claimInboxJobOperation,
+  recordInboxSnapshotErrorOperation,
   reportInboxStateOperation,
   resolveSentInboxJobsOperation,
   setInboxJobStateOperation,
@@ -1226,6 +1227,7 @@ export function buildMachineRegistry(): NeonOperationRegistry {
   // The dashboard inbox (step 032): report what Linked Helper holds, then
   // claim, apply and settle message jobs. Still no read of another notebook.
   registry.registerCommand(MACHINE_INBOX_COMMANDS.reportState, reportInboxStateOperation)
+  registry.registerCommand(MACHINE_INBOX_COMMANDS.recordSnapshotError, recordInboxSnapshotErrorOperation)
   registry.registerCommand(MACHINE_INBOX_COMMANDS.upsertChats, upsertInboxChatsOperation)
   registry.registerCommand(MACHINE_INBOX_COMMANDS.applyPendingSnapshot, applyPendingSnapshotOperation)
   registry.registerCommand(MACHINE_INBOX_COMMANDS.resolveSent, resolveSentInboxJobsOperation)
