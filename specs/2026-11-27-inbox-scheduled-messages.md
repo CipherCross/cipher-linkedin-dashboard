@@ -39,18 +39,22 @@ run `python3 agent.py message-once` by hand after each step (or wait two minutes
    (`message-once` prints "sending ready" and the Inbox shows the runner note). If the
    status is not in the title on this build, every guard treats the runner as busy.
 
-## 2. Rollout order
+## 2. Rollout
 
-1. Apply ledger step 032 to production (and to uitop before it gets this build), then
-   promote 032 into `PROTECTED_PATHS` / `IMMUTABLE_BASELINE` in the next session.
-2. Push `main` (Vercel deploys). Until 032 is applied only `#/inbox` errors; nothing
-   else reads the new tables.
-3. Publish agent 1.32.0 (`sync-agent/deploy.sh`; `installer/release.json` is already
-   pinned to it and its raw URL resolves once `main` is pushed). Every notebook then
-   reports chats and pending messages (read-only). Notebooks without the two-minute
-   publish task report only with each 30-minute sync.
-4. Run section 1 on one notebook, then switch `inbox_send_enabled` on per notebook from
-   the Health page (Advanced).
+Done on 2026-11-27: ledger step 032 applied on production (32/32, verified), `main`
+pushed and deployed, the three inbox reads run against production, and agent 1.32.0
+published and verified with the notebooks' public key. Every notebook reports chats and
+pending messages read-only; sending is off everywhere.
+
+Still to do:
+
+1. Promote 032 into `PROTECTED_PATHS` / `IMMUTABLE_BASELINE` in the next session (the
+   convention: the session after the one that applied it).
+2. Run section 1 on one notebook, then switch `inbox_send_enabled` on per notebook from
+   the Health page (Advanced). A notebook without the two-minute publish task reports
+   only with each 30-minute sync and never applies a job.
+3. uitop: apply ledger steps up to 032 there before it gets this build (it deploys by
+   hand).
 
 ## 3. Known limits
 
