@@ -231,7 +231,7 @@ Vercel functions using Vercel AI SDK + `@ai-sdk/anthropic`. Shared core `fronten
   implementation (live coach and trainer): trainable prompt → fixed `COACH_HARNESS` (tags, output
   contract, never-critique-sequence) → playbook → ICP. The live coach runs the **published**
   `coach_prompt_versions` row (`DEFAULT_COACH_PROMPT` until one is published); its cache marker
-  `v3|p<version>|…` makes a publish invalidate every cached take, which regenerates when next requested.
+  `v4|p<version>|…` makes a publish invalidate every cached take, which regenerates when next requested.
   **Strategy → Coach training** (`src/pages/CoachTraining.tsx`, `_lib/coachTraining.ts`, served as
   `mode: 'training.*'` on `/api/coach` because the deployment is at its function limit) is the
   humanizer-style loop: live conversations (optional cut point) → runs on the working version →
@@ -253,7 +253,7 @@ Vercel functions using Vercel AI SDK + `@ai-sdk/anthropic`. Shared core `fronten
   instructions, and facts outside it stay in [brackets]. A context change regenerates the take
   (marker `…|c<stamp>`). The conversation modal shows the same facts under Context.
 - `notify-replies.ts` — Slack alert per new inbound reply. The sync agent pings it (POST,
-  open + self-limiting) after every successful push; claims `messages.notified_at IS NULL`
+  machine `lha.` token, legacy `NOTIFY_SECRET` fallback; self-limiting) after every successful push; claims `messages.notified_at IS NULL`
   rows via atomic UPDATE (concurrent pings are the common case), un-claims on Slack failure.
   Stale rows (>14 d) are marked without posting. Daily cron GET is the lost-ping sweep.
 
