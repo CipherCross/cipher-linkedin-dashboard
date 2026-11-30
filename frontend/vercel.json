@@ -44,6 +44,7 @@
   ],
   "rewrites": [
     { "source": "/api/reclassify", "destination": "/api/classify?mode=reclassify" },
+    { "source": "/v2/:path*", "destination": "https://lndashboardv2.vercel.app/v2/:path*" },
     { "source": "/(.*)", "destination": "/index.html" }
   ]
 }
